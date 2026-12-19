@@ -225,17 +225,6 @@ if ($LASTEXITCODE -ne 0) {
   throw "opsdeck-agent enrollment failed with exit code $LASTEXITCODE"
 }
 
-$taskName = 'OpsDeckAgent'
-$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$action = New-ScheduledTaskAction -Execute $exePath -WorkingDirectory $installDir
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
-$principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 365)
-
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-Start-ScheduledTask -TaskName $taskName
-Write-Host "[opsdeck] Scheduled task '$taskName' registered (AtLogOn, interactive session) and started."
-
 if ($WithVNC) {
   Write-Host "[opsdeck] Installing TightVNC via winget and configuring loopback-only port 5900..."
   winget install --id GlavSoft.TightVNC -e --accept-package-agreements --accept-source-agreements
@@ -249,7 +238,31 @@ if ($WithVNC) {
   if (Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue) {
     Restart-Service -Name 'tvnserver' -Force
   }
+  for ($i = 0; $i -lt 10; $i++) {
+    try {
+      $probe = New-Object System.Net.Sockets.TcpClient
+      $ar = $probe.BeginConnect('127.0.0.1', 5900, $null, $null)
+      if ($ar.AsyncWaitHandle.WaitOne(500, $false) -and $probe.Connected) {
+        $probe.EndConnect($ar)
+        $probe.Close()
+        break
+      }
+      $probe.Close()
+    } catch {}
+    Start-Sleep -Milliseconds 500
+  }
 }
+
+$taskName = 'OpsDeckAgent'
+$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$action = New-ScheduledTaskAction -Execute $exePath -WorkingDirectory $installDir
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+$principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 365)
+
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+Start-ScheduledTask -TaskName $taskName
+Write-Host "[opsdeck] Scheduled task '$taskName' registered (AtLogOn, interactive session) and started."
 
 Start-Sleep -Seconds 1
 try {

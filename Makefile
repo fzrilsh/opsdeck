@@ -45,6 +45,7 @@ build: build-web build-server build-agent build-agents-all build-hp-agent
 build-agents-all: build-agent
 	mkdir -p bin/agents
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/agents/opsdeck-agent-windows-amd64.exe ./cmd/opsdeck-agent
+	CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/agents/opsdeck-agent-windows-arm64.exe ./cmd/opsdeck-agent
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/agents/opsdeck-agent-linux-amd64 ./cmd/opsdeck-agent
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/agents/opsdeck-agent-linux-arm64 ./cmd/opsdeck-agent
 	cp -f bin/opsdeck-agent bin/agents/opsdeck-agent-darwin-arm64

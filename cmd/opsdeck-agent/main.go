@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,8 +45,9 @@ type agentClient struct {
 	tools    *localToolRunner
 	tts      *localTTSEngine
 	ttsQueue chan ttsJobRequest
-	vnc      *localVNCBridge
-	pty      *localPTYManager
+	vnc          *localVNCBridge
+	pty          *localPTYManager
+	lastVNCState atomic.Int32 // 0=unknown, 1=unavailable, 2=available
 }
 
 func (a *agentClient) setConn(c *websocket.Conn) {
@@ -74,6 +76,11 @@ func (a *agentClient) sendRegisterTools(c *websocket.Conn) {
 	}
 	ttsReady, ttsSR := a.tts.Status()
 	vncReady := a.vnc != nil && a.vnc.IsAvailable()
+	vncState := int32(1)
+	if vncReady {
+		vncState = 2
+	}
+	a.lastVNCState.Store(vncState)
 	axTrusted, srTrusted := desktopPermissionStatus()
 	caps := platformCapabilities(a, ttsReady, vncReady)
 
@@ -205,6 +212,17 @@ func (a *agentClient) collectAndPush(ctx context.Context, c *websocket.Conn) {
 	}
 	if err := a.writeJSON(c, payload); err != nil {
 		log.Printf("[opsdeck-agent] telemetry push failed: %v", err)
+		return
+	}
+	// Re-register capabilities dynamically if local VNC availability changed since last registration.
+	curVNC := a.vnc != nil && a.vnc.IsAvailable()
+	curState := int32(1)
+	if curVNC {
+		curState = 2
+	}
+	if prev := a.lastVNCState.Load(); prev != 0 && prev != curState {
+		log.Printf("[opsdeck-agent] local VNC availability changed (%v -> %v); re-registering capabilities", prev == 2, curVNC)
+		a.sendRegisterTools(c)
 	}
 }
 
