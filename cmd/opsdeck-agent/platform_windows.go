@@ -681,6 +681,9 @@ func platformCapabilities(_ *agentClient, _ bool, vncReady bool) []string {
 	if findWinDockerBin() != "" {
 		caps = append(caps, "docker")
 	}
+	if axTrusted, _ := desktopPermissionStatus(); axTrusted {
+		caps = append(caps, "desktopControl")
+	}
 	if vncReady {
 		caps = append(caps, "vnc")
 	}
@@ -758,13 +761,106 @@ func platformToolSpecs(_ *localToolRunner) []agenthub.RemoteToolSpec {
 		},
 		{
 			Name:        "take_screenshot",
-			Description: "Capture the current Windows desktop screen as a JPEG attachment for chat display.",
+			Description: "Capture the current Windows desktop screen and attach the image ONLY for the user to see in chat (ONLY use when the user explicitly asks for a screenshot/ss). IMPORTANT: You CANNOT see images returned by take_screenshot; use desktop_observe_ui (Windows UI Automation view tree) or desktop_observe_screen instead.",
 			ParametersSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
 					"delay_seconds": {"type": "integer", "description": "Optional delay in seconds (0-30, default 0) before capturing"},
 					"caption": {"type": "string", "description": "Optional caption describing what was captured"}
 				}
+			}`),
+		},
+		{
+			Name:        "desktop_list_windows",
+			Description: "List visible Windows top-level windows and frontmost app details with logical screen dimensions, interactive desktop trust status, and normalized window bounds [0,1]. Fast, zero vision tokens.",
+			ParametersSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {}
+			}`),
+		},
+		{
+			Name:        "desktop_observe_ui",
+			Description: "Scan the frontmost Windows app UI Automation (IUIAutomation) view tree. Returns interactive elements with ref IDs (e1, e2...), normalized bounds, SemanticLocators, and canvasLikely flag.",
+			ParametersSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"app": {"type": "string", "description": "Optional app process name or window title to wait for/focus before observing"},
+					"wait_for_app": {"type": "string", "description": "Optional app process name or window title to wait until ready via cold-start readiness gate"},
+					"wait_timeout_seconds": {"type": "integer", "description": "Optional max seconds (1-45) to wait for app readiness"},
+					"max_elements": {"type": "integer", "description": "Max interactive elements to return (10-250, default 120)"},
+					"max_depth": {"type": "integer", "description": "Max UIA tree depth (4-40, default 28)"}
+				}
+			}`),
+		},
+		{
+			Name:        "desktop_act",
+			Description: "Execute a native Windows GUI action (click, double_click, right_click, type, key, scroll, drag, focus_window, wait) via Win32 SendInput using cached ref IDs or normalized [0,1] coordinates, with physical mouse takeover guard and post-action UI delta.",
+			ParametersSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"action": {"type": "string", "enum": ["click", "double_click", "right_click", "type", "key", "scroll", "drag", "focus_window", "wait"], "description": "GUI action to execute"},
+					"ref": {"type": "string", "description": "Element ref ID from desktop_observe_ui (e.g. 'e3')"},
+					"snapshot_id": {"type": "string", "description": "Optional snapshotId from desktop_observe_ui (defaults to latest)"},
+					"x": {"type": "number", "description": "Normalized X coordinate [0,1] when ref is omitted"},
+					"y": {"type": "number", "description": "Normalized Y coordinate [0,1] when ref is omitted"},
+					"to_ref": {"type": "string", "description": "Target element ref for drag action"},
+					"to_x": {"type": "number", "description": "Normalized target X [0,1] for drag action"},
+					"to_y": {"type": "number", "description": "Normalized target Y [0,1] for drag action"},
+					"text": {"type": "string", "description": "Text to type for type action"},
+					"clear_first": {"type": "boolean", "description": "Send Ctrl+A + Backspace before typing"},
+					"chord": {"type": "array", "items": {"type": "string"}, "description": "Key chord array, e.g. [\"Control\",\"l\"], [\"Alt\",\"F4\"], [\"Enter\"], [\"Escape\"]"},
+					"direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction"},
+					"amount": {"type": "integer", "description": "Scroll tick amount (default 5)"},
+					"dx": {"type": "integer", "description": "Raw horizontal scroll delta"},
+					"dy": {"type": "integer", "description": "Raw vertical scroll delta"},
+					"app": {"type": "string", "description": "App process name or window title for focus_window"},
+					"wait_ms": {"type": "integer", "description": "Wait duration in ms (50-10000) for wait action"},
+					"wait_timeout_seconds": {"type": "integer", "description": "Timeout seconds for focus_window readiness gate"}
+				},
+				"required": ["action"]
+			}`),
+		},
+		{
+			Name:        "desktop_observe_screen",
+			Description: "On-demand native GDI32 JPEG vision capture (max 1280px wide, optional normalized ROI crop) for canvas apps or when the UI Automation view tree is insufficient.",
+			ParametersSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"roi": {
+						"type": "object",
+						"description": "Optional normalized [0,1] region of interest crop",
+						"properties": {
+							"x": {"type": "number"},
+							"y": {"type": "number"},
+							"w": {"type": "number"},
+							"h": {"type": "number"}
+						}
+					}
+				}
+			}`),
+		},
+		{
+			Name:        "desktop_run_flow",
+			Description: "Replay a parameterized multi-step desktop workflow locally on Windows using Semantic UIA Locators and Smart Cold-Start Readiness Gate. Pauses on risky steps for confirmation and returns needs_heal on locator divergence.",
+			ParametersSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"flow_id": {"type": "string", "description": "Optional saved flow ID"},
+					"app": {"type": "string", "description": "Default target app process name or title"},
+					"steps": {"type": "array", "items": {"type": "object"}, "description": "FlowStep list"},
+					"params": {"type": "object", "description": "Key-value parameters for {{param}} substitution"},
+					"approve_risky": {"type": "boolean", "description": "Set true only after user approved confirm_risky pause"},
+					"start_index": {"type": "integer", "description": "Step index to start or resume from (default 0)"}
+				},
+				"required": ["steps"]
+			}`),
+		},
+		{
+			Name:        "desktop_abort",
+			Description: "Immediately abort any active desktop automation/wait on Windows and release all held modifier keys.",
+			ParametersSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {}
 			}`),
 		},
 	}
@@ -780,6 +876,18 @@ func platformExecuteTool(ctx context.Context, r *localToolRunner, toolName strin
 		return winStorageBreakdown(ctx, r, rawArgs)
 	case "take_screenshot":
 		return takeWinScreenshot(ctx, rawArgs)
+	case "desktop_list_windows":
+		return r.desktopListWindows(ctx)
+	case "desktop_observe_ui":
+		return r.desktopObserveUI(ctx, rawArgs)
+	case "desktop_act":
+		return r.desktopAct(ctx, rawArgs)
+	case "desktop_observe_screen":
+		return r.desktopObserveScreen(ctx, rawArgs)
+	case "desktop_run_flow":
+		return r.desktopRunFlow(ctx, rawArgs)
+	case "desktop_abort":
+		return r.desktopAbort()
 	case "__mac_save_file", "save_file":
 		return r.saveUploadedFileToMac(rawArgs)
 	default:
@@ -1151,6 +1259,13 @@ func captureWinScreenJPEG(maxWidth, quality int) ([]byte, int, int, error) {
 	}
 	if w <= 0 || h <= 0 {
 		return nil, 0, 0, errors.New("unable to query Windows screen dimensions (no active interactive desktop session?)")
+	}
+	return captureWinRectJPEG(srcX, srcY, w, h, maxWidth, quality)
+}
+
+func captureWinRectJPEG(srcX, srcY, w, h, maxWidth, quality int) ([]byte, int, int, error) {
+	if w <= 0 || h <= 0 {
+		return nil, 0, 0, errors.New("invalid Windows capture rectangle dimensions")
 	}
 
 	outW, outH := w, h

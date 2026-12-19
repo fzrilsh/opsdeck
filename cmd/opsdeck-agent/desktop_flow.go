@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -677,7 +678,7 @@ func (r *localToolRunner) executeDesktopAct(ctx context.Context, startGen uint64
 			return map[string]any{"ok": false, "action": action, "pausedByUser": true, "reason": reason}, nil
 		}
 		if p.ClearFirst {
-			if err := backend.KeyChord([]string{"Command", "a"}); err != nil {
+			if err := backend.KeyChord(selectAllChord()); err != nil {
 				return nil, err
 			}
 			_ = sleepWithContext(ctx, 40*time.Millisecond)
@@ -962,7 +963,14 @@ func substituteTemplateParams(raw string, params map[string]string) (string, err
 	return out, nil
 }
 
-// MatchSemanticLocator resolves a semantic AX locator against live UI elements using weighted scoring.
+func selectAllChord() []string {
+	if runtime.GOOS == "windows" {
+		return []string{"Control", "a"}
+	}
+	return []string{"Command", "a"}
+}
+
+// MatchSemanticLocator resolves a semantic AX/UIA locator against live UI elements using weighted scoring.
 func MatchSemanticLocator(elements []UIElement, locator SemanticLocator, params map[string]string) (UIElement, int, error) {
 	if len(elements) == 0 {
 		return UIElement{}, 0, errors.New("no UI elements available to match locator")
@@ -1020,7 +1028,7 @@ func MatchSemanticLocator(elements []UIElement, locator SemanticLocator, params 
 		elValue := strings.ToLower(strings.TrimSpace(el.Value))
 
 		if wantLabel != "" {
-			if elLabel == wantLabel || elPlaceholder == wantLabel || (el.Role == "AXStaticText" && elValue == wantLabel) {
+			if elLabel == wantLabel || elPlaceholder == wantLabel || ((el.Role == "AXStaticText" || el.Role == "StaticText") && elValue == wantLabel) {
 				score += 35
 				matchedTextOrID = true
 			}
