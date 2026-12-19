@@ -738,12 +738,12 @@ func platformToolSpecs(_ *localToolRunner) []agenthub.RemoteToolSpec {
 		},
 		{
 			Name:                 "open_app_or_url",
-			Description:          "Open an application, file, folder, or URL on this Windows device via cmd /c start. Requires user confirmation.",
+			Description:          "Open an application (auto-discovers plain names like 'VoxiType', 'WhatsApp', 'Chrome' via running windows, Start Menu shortcuts, Registry App Paths, and Get-StartApps / shell:AppsFolder), Store/MSIX AppID, file/folder path, or URL on this Windows device. Requires user confirmation.",
 			RequiresConfirmation: true,
 			ParametersSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
-					"target": {"type": "string", "description": "Application name/path, file/folder path, or URL to open"}
+					"target": {"type": "string", "description": "Application name, AppID, executable/file/folder path, or URL to open"}
 				},
 				"required": ["target"]
 			}`),
@@ -871,7 +871,7 @@ func platformExecuteTool(ctx context.Context, r *localToolRunner, toolName strin
 	case "run_shell":
 		return runWinShell(ctx, rawArgs)
 	case "open_app_or_url":
-		return openWinTarget(ctx, rawArgs)
+		return openWinTarget(ctx, r, rawArgs)
 	case "get_storage_breakdown":
 		return winStorageBreakdown(ctx, r, rawArgs)
 	case "take_screenshot":
@@ -939,7 +939,232 @@ func runWinShell(ctx context.Context, rawArgs json.RawMessage) (string, error) {
 	return text, nil
 }
 
-func openWinTarget(ctx context.Context, rawArgs json.RawMessage) (string, error) {
+type winStartApp struct {
+	Name  string `json:"Name"`
+	AppID string `json:"AppID"`
+}
+
+func normalizeWinAppKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.TrimSuffix(s, ".exe")
+	s = strings.TrimSuffix(s, ".lnk")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isWinURITarget(target string) bool {
+	low := strings.ToLower(strings.TrimSpace(target))
+	for _, prefix := range []string{"http://", "https://", "mailto:", "ms-settings:", "ms-windows-store:", "shell:"} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseStartAppsJSON(raw []byte) ([]winStartApp, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var list []winStartApp
+		if err := json.Unmarshal([]byte(trimmed), &list); err != nil {
+			return nil, err
+		}
+		return list, nil
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var single winStartApp
+		if err := json.Unmarshal([]byte(trimmed), &single); err != nil {
+			return nil, err
+		}
+		return []winStartApp{single}, nil
+	}
+	return nil, errors.New("unexpected Get-StartApps output format")
+}
+
+func matchStartApp(apps []winStartApp, query string) (winStartApp, bool) {
+	qRaw := strings.ToLower(strings.TrimSpace(query))
+	qNorm := normalizeWinAppKey(query)
+	if qRaw == "" && qNorm == "" {
+		return winStartApp{}, false
+	}
+
+	// Pass 1: exact Name or AppID match (case-insensitive)
+	for _, app := range apps {
+		if strings.TrimSpace(app.AppID) == "" {
+			continue
+		}
+		nameLow := strings.ToLower(strings.TrimSpace(app.Name))
+		idLow := strings.ToLower(strings.TrimSpace(app.AppID))
+		if nameLow == qRaw || idLow == qRaw || (qNorm != "" && normalizeWinAppKey(app.Name) == qNorm) {
+			return app, true
+		}
+	}
+
+	// Pass 2: normalized substring match on Name or AppID
+	if qNorm != "" {
+		for _, app := range apps {
+			if strings.TrimSpace(app.AppID) == "" {
+				continue
+			}
+			if strings.Contains(normalizeWinAppKey(app.Name), qNorm) || strings.Contains(strings.ToLower(app.AppID), qRaw) {
+				return app, true
+			}
+		}
+	}
+	return winStartApp{}, false
+}
+
+func findMatchingShortcutInDirs(dirs []string, query string) (string, string, bool) {
+	qRaw := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(query), ".lnk"))
+	qNorm := normalizeWinAppKey(query)
+	if qRaw == "" && qNorm == "" {
+		return "", "", false
+	}
+
+	var bestPartialPath, bestPartialName string
+	for _, root := range dirs {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			continue
+		}
+		info, err := os.Stat(root)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		rootDepth := strings.Count(filepath.Clean(root), string(os.PathSeparator))
+		var exactPath, exactName string
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
+			if werr != nil || exactPath != "" {
+				return nil
+			}
+			if d.IsDir() {
+				if strings.Count(filepath.Clean(path), string(os.PathSeparator))-rootDepth >= 4 {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.EqualFold(filepath.Ext(d.Name()), ".lnk") {
+				return nil
+			}
+			stem := strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))
+			stemLow := strings.ToLower(strings.TrimSpace(stem))
+			stemNorm := normalizeWinAppKey(stem)
+			if stemLow == qRaw || (qNorm != "" && stemNorm == qNorm) {
+				exactPath = path
+				exactName = stem
+				return filepath.SkipAll
+			}
+			if bestPartialPath == "" && qNorm != "" && strings.Contains(stemNorm, qNorm) {
+				bestPartialPath = path
+				bestPartialName = stem
+			}
+			return nil
+		})
+		if exactPath != "" {
+			return exactPath, exactName, true
+		}
+	}
+	if bestPartialPath != "" {
+		return bestPartialPath, bestPartialName, true
+	}
+	return "", "", false
+}
+
+func findWinAppPathsRegistry(query string) (string, string, bool) {
+	qLow := strings.ToLower(strings.TrimSpace(query))
+	qNorm := normalizeWinAppKey(query)
+	qExe := qLow
+	if !strings.HasSuffix(qExe, ".exe") {
+		qExe += ".exe"
+	}
+
+	const appPathsKey = `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths`
+	roots := []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE}
+
+	// Pass 1: exact subkey lookup (<target>.exe or <target>)
+	for _, root := range roots {
+		for _, sub := range []string{qExe, qLow} {
+			k, err := registry.OpenKey(root, appPathsKey+`\`+sub, registry.QUERY_VALUE)
+			if err != nil {
+				continue
+			}
+			val, _, verr := k.GetStringValue("")
+			_ = k.Close()
+			exePath := strings.Trim(strings.TrimSpace(val), `"`)
+			if verr == nil && exePath != "" {
+				if info, serr := os.Stat(exePath); serr == nil && !info.IsDir() {
+					return exePath, strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath)), true
+				}
+			}
+		}
+	}
+
+	// Pass 2: fuzzy subkey scan
+	if qNorm == "" {
+		return "", "", false
+	}
+	for _, root := range roots {
+		parent, err := registry.OpenKey(root, appPathsKey, registry.ENUMERATE_SUB_KEYS)
+		if err != nil {
+			continue
+		}
+		names, _ := parent.ReadSubKeyNames(-1)
+		_ = parent.Close()
+		for _, name := range names {
+			if !strings.Contains(normalizeWinAppKey(name), qNorm) {
+				continue
+			}
+			k, kerr := registry.OpenKey(root, appPathsKey+`\`+name, registry.QUERY_VALUE)
+			if kerr != nil {
+				continue
+			}
+			val, _, verr := k.GetStringValue("")
+			_ = k.Close()
+			exePath := strings.Trim(strings.TrimSpace(val), `"`)
+			if verr == nil && exePath != "" {
+				if info, serr := os.Stat(exePath); serr == nil && !info.IsDir() {
+					return exePath, strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath)), true
+				}
+			}
+		}
+	}
+	return "", "", false
+}
+
+func discoverWinStartApp(ctx context.Context, query string) (winStartApp, bool) {
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, resolveWinPowerShell(), "-NoProfile", "-NonInteractive", "-Command", "Get-StartApps | ConvertTo-Json -Compress").Output()
+	if err != nil {
+		return winStartApp{}, false
+	}
+	apps, err := parseStartAppsJSON(out)
+	if err != nil {
+		return winStartApp{}, false
+	}
+	return matchStartApp(apps, query)
+}
+
+func launchViaCmdStart(ctx context.Context, target string) error {
+	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(runCtx, "cmd.exe", "/c", "start", "", target).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func openWinTarget(ctx context.Context, r *localToolRunner, rawArgs json.RawMessage) (string, error) {
 	var p struct {
 		Target string `json:"target"`
 	}
@@ -950,16 +1175,171 @@ func openWinTarget(ctx context.Context, rawArgs json.RawMessage) (string, error)
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		target = expandHomePath(target, home)
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(runCtx, "cmd.exe", "/c", "start", "", target).CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("failed to open %q: %v (%s)", target, err, strings.TrimSpace(string(out)))
+
+	// 1. URI schemes (http/https/mailto/ms-settings/shell:)
+	if isWinURITarget(target) {
+		low := strings.ToLower(target)
+		if strings.HasPrefix(low, "shell:") {
+			if err := exec.Command("explorer.exe", target).Start(); err != nil {
+				return "", fmt.Errorf("failed to open %q: %w", target, err)
+			}
+			return mustJSON(map[string]any{
+				"opened":         true,
+				"kind":           "uri",
+				"target":         target,
+				"resolvedVia":    "explorer_shell_uri",
+				"resolvedTarget": target,
+			}), nil
+		}
+		if err := launchViaCmdStart(ctx, target); err != nil {
+			return "", fmt.Errorf("failed to open %q: %v", target, err)
+		}
+		return mustJSON(map[string]any{
+			"opened":         true,
+			"kind":           "url",
+			"target":         target,
+			"resolvedVia":    "cmd_start_uri",
+			"resolvedTarget": target,
+		}), nil
 	}
-	return mustJSON(map[string]any{
-		"opened": true,
-		"target": target,
-	}), nil
+
+	// 2. Existing local file or directory path
+	if _, err := os.Stat(target); err == nil {
+		if lerr := launchViaCmdStart(ctx, target); lerr != nil {
+			return "", fmt.Errorf("failed to open path %q: %v", target, lerr)
+		}
+		return mustJSON(map[string]any{
+			"opened":         true,
+			"kind":           "path",
+			"target":         target,
+			"resolvedVia":    "cmd_start_path",
+			"resolvedTarget": target,
+		}), nil
+	}
+
+	// 3. Focus existing running window if already open
+	if r != nil {
+		backend := r.ensureDesktopBackend()
+		if st, perr := backend.ProbeApp(ctx, target, target); perr == nil && st.Running && st.WindowCount > 0 {
+			_ = backend.ActivateApp(ctx, st.MatchedName, target)
+			stAfter, _ := backend.ProbeApp(ctx, st.MatchedName, target)
+			return mustJSON(map[string]any{
+				"opened":         true,
+				"alreadyRunning": true,
+				"kind":           "app",
+				"target":         target,
+				"resolvedVia":    "running_window",
+				"resolvedTarget": st.MatchedName,
+				"appName":        st.MatchedName,
+				"running":        true,
+				"ready":          true,
+				"frontmost":      stAfter.Frontmost,
+				"windowCount":    stAfter.WindowCount,
+				"windowTitle":    stAfter.WindowTitle,
+			}), nil
+		}
+	}
+
+	// 4. Smart Windows app discovery:
+	//    a) Start Menu & Desktop .lnk shortcuts
+	//    b) Registry App Paths
+	//    c) Get-StartApps -> explorer.exe shell:AppsFolder\<AppID>
+	//    d) PATH LookPath / raw cmd start fallback
+	var (
+		resolvedVia    string
+		resolvedTarget string
+		matchedAppName string
+		launchErr      error
+	)
+
+	var shortcutDirs []string
+	if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
+		shortcutDirs = append(shortcutDirs, filepath.Join(pd, "Microsoft", "Windows", "Start Menu", "Programs"))
+	}
+	if ad := strings.TrimSpace(os.Getenv("APPDATA")); ad != "" {
+		shortcutDirs = append(shortcutDirs, filepath.Join(ad, "Microsoft", "Windows", "Start Menu", "Programs"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		shortcutDirs = append(shortcutDirs, filepath.Join(home, "Desktop"))
+	}
+
+	if lnkPath, lnkName, ok := findMatchingShortcutInDirs(shortcutDirs, target); ok {
+		resolvedVia = "start_menu_shortcut"
+		resolvedTarget = lnkPath
+		matchedAppName = lnkName
+		launchErr = launchViaCmdStart(ctx, lnkPath)
+	} else if exePath, appName, ok := findWinAppPathsRegistry(target); ok {
+		resolvedVia = "registry_app_paths"
+		resolvedTarget = exePath
+		matchedAppName = appName
+		launchErr = exec.Command(exePath).Start()
+	} else if app, ok := discoverWinStartApp(ctx, target); ok {
+		resolvedVia = "get_start_apps"
+		resolvedTarget = `shell:AppsFolder\` + app.AppID
+		matchedAppName = app.Name
+		launchErr = exec.Command("explorer.exe", resolvedTarget).Start()
+	} else if exePath, err := exec.LookPath(target); err == nil {
+		resolvedVia = "path_lookup"
+		resolvedTarget = exePath
+		matchedAppName = strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
+		launchErr = exec.Command(exePath).Start()
+	} else {
+		resolvedVia = "cmd_start_fallback"
+		resolvedTarget = target
+		matchedAppName = target
+		launchErr = launchViaCmdStart(ctx, target)
+	}
+
+	if launchErr != nil {
+		return "", fmt.Errorf("failed to open %q (tried running windows, Start Menu shortcuts, Registry App Paths, Get-StartApps, and PATH): %v", target, launchErr)
+	}
+
+	// Post-launch window readiness poll (up to 8s) so caller knows when app window is actually ready.
+	resp := map[string]any{
+		"opened":         true,
+		"kind":           "app",
+		"target":         target,
+		"resolvedVia":    resolvedVia,
+		"resolvedTarget": resolvedTarget,
+		"appName":        matchedAppName,
+	}
+	if r != nil {
+		backend := r.ensureDesktopBackend()
+		deadline := time.Now().Add(8 * time.Second)
+		var lastState macAppWindowState
+		for {
+			st, perr := backend.ProbeApp(ctx, matchedAppName, target)
+			if perr == nil {
+				lastState = st
+				if st.Running && st.WindowCount > 0 {
+					if !st.Frontmost {
+						_ = backend.ActivateApp(ctx, st.MatchedName, target)
+						if st2, perr2 := backend.ProbeApp(ctx, st.MatchedName, target); perr2 == nil {
+							lastState = st2
+						}
+					}
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			if sleepWithContext(ctx, 300*time.Millisecond) != nil {
+				break
+			}
+		}
+		if lastState.MatchedName != "" {
+			resp["appName"] = lastState.MatchedName
+		}
+		resp["running"] = lastState.Running
+		resp["ready"] = lastState.Running && lastState.WindowCount > 0
+		resp["frontmost"] = lastState.Frontmost
+		resp["windowCount"] = lastState.WindowCount
+		if lastState.WindowTitle != "" {
+			resp["windowTitle"] = lastState.WindowTitle
+		}
+	}
+	return mustJSON(resp), nil
 }
 
 type winStorageEntry struct {
