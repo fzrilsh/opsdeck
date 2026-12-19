@@ -235,6 +235,9 @@ if ($WithVNC) {
   Set-ItemProperty -Path $regPath -Name 'AllowLoopback' -Type DWord -Value 1
   Set-ItemProperty -Path $regPath -Name 'LoopbackOnly' -Type DWord -Value 1
   Set-ItemProperty -Path $regPath -Name 'RfbPort' -Type DWord -Value 5900
+  if (-not (Get-ItemProperty -Path $regPath -Name 'Password' -ErrorAction SilentlyContinue)) {
+    Set-ItemProperty -Path $regPath -Name 'UseVncAuthentication' -Type DWord -Value 0
+  }
   if (Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue) {
     Restart-Service -Name 'tvnserver' -Force
   }
