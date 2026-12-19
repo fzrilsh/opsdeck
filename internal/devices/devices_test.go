@@ -11,7 +11,7 @@ func TestSeedDevicesAndAlertDefaults(t *testing.T) {
 	ctx := context.Background()
 	st := NewStore(nil)
 
-	if err := st.EnsureSeedDevices(ctx, "My Hub", "Primary Server", true); err != nil {
+	if err := st.EnsureSeedDevices(ctx, "My Hub", "Primary Server"); err != nil {
 		t.Fatalf("EnsureSeedDevices failed: %v", err)
 	}
 
@@ -23,20 +23,35 @@ func TestSeedDevicesAndAlertDefaults(t *testing.T) {
 		t.Fatalf("unexpected hub device: %+v", hub)
 	}
 
-	mac, err := st.GetDevice(ctx, "macbook")
-	if err != nil {
-		t.Fatalf("GetDevice macbook failed: %v", err)
+	// Hardcoded legacy devices must not be seeded automatically.
+	if _, err := st.GetDevice(ctx, "macbook"); !errors.Is(err, ErrDeviceNotFound) {
+		t.Fatalf("expected macbook not to be auto-seeded, got %v", err)
 	}
-	if mac.Kind != KindWorkstation || mac.AlertOffline || !mac.LegacySecretAllowed {
-		t.Fatalf("unexpected macbook seed: %+v", mac)
+	if _, err := st.GetDevice(ctx, "oppo-a58"); !errors.Is(err, ErrDeviceNotFound) {
+		t.Fatalf("expected oppo-a58 not to be auto-seeded, got %v", err)
 	}
 
-	hp, err := st.GetDevice(ctx, "oppo-a58")
-	if err != nil {
-		t.Fatalf("GetDevice oppo-a58 failed: %v", err)
+	// Default fallback hub ID when empty.
+	emptyStore := NewStore(nil)
+	if err := emptyStore.EnsureSeedDevices(ctx, "", ""); err != nil {
+		t.Fatalf("EnsureSeedDevices with empty hubID failed: %v", err)
 	}
-	if hp.Kind != KindStandby || !hp.AlertOffline || !hp.LegacySecretAllowed {
-		t.Fatalf("unexpected oppo-a58 seed: %+v", hp)
+	if _, err := emptyStore.GetDevice(ctx, "hub"); err != nil {
+		t.Fatalf("expected fallback hub device id 'hub', got %v", err)
+	}
+
+	// Deleting a remote device and calling EnsureSeedDevices again must not resurrect it.
+	if _, err := st.CreateDevice(ctx, CreateDeviceInput{ID: "oppo-a58", Name: "Standby Phone", Kind: KindStandby}); err != nil {
+		t.Fatalf("CreateDevice oppo-a58 failed: %v", err)
+	}
+	if err := st.DeleteDevice(ctx, "oppo-a58"); err != nil {
+		t.Fatalf("DeleteDevice oppo-a58 failed: %v", err)
+	}
+	if err := st.EnsureSeedDevices(ctx, "My Hub", "Primary Server"); err != nil {
+		t.Fatalf("EnsureSeedDevices after delete failed: %v", err)
+	}
+	if _, err := st.GetDevice(ctx, "oppo-a58"); !errors.Is(err, ErrDeviceNotFound) {
+		t.Fatalf("expected deleted oppo-a58 not to reappear after EnsureSeedDevices, got %v", err)
 	}
 
 	// Refusing deletion of local hub device
@@ -67,8 +82,18 @@ func TestTokenLifecycleAndEnrollmentExchange(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	st.now = func() time.Time { return now }
 
-	if err := st.EnsureSeedDevices(ctx, "neolite", "Neolite", true); err != nil {
+	if err := st.EnsureSeedDevices(ctx, "neolite", "Neolite"); err != nil {
 		t.Fatalf("seed failed: %v", err)
+	}
+	if _, err := st.CreateDevice(ctx, CreateDeviceInput{
+		ID:                  "macbook",
+		Name:                "MacBook Pro",
+		Kind:                KindWorkstation,
+		OS:                  "darwin",
+		Transport:           TransportWS,
+		LegacySecretAllowed: true,
+	}); err != nil {
+		t.Fatalf("create macbook failed: %v", err)
 	}
 
 	// Legacy secret works for seeded macbook

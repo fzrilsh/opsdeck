@@ -264,7 +264,7 @@ func TestAgentAvailableWhenMacBookOffline(t *testing.T) {
 	dataDir := t.TempDir()
 	hub := agenthub.NewHub("secret")
 	devStore := devices.NewStore(nil)
-	_ = devStore.EnsureSeedDevices(context.Background(), "neolite", "neolite", true)
+	_ = devStore.EnsureSeedDevices(context.Background(), "neolite", "neolite")
 
 	handler, err := NewSystem(BuiltinDeps{
 		Config:  config.ServerConfig{DataDir: dataDir, HubDeviceID: "neolite", HubDeviceLabel: "neolite"},
@@ -328,7 +328,7 @@ func TestMultiDeviceToolResolutionAndActiveDevice(t *testing.T) {
 	ctx := context.Background()
 	hub := agenthub.NewHub("secret")
 	devStore := devices.NewStore(nil)
-	_ = devStore.EnsureSeedDevices(ctx, "neolite", "neolite", true)
+	_ = devStore.EnsureSeedDevices(ctx, "neolite", "neolite")
 	_, err := devStore.CreateDevice(ctx, devices.CreateDeviceInput{
 		ID:           "pc-rumah",
 		Name:         "Home Windows PC",
@@ -338,6 +338,15 @@ func TestMultiDeviceToolResolutionAndActiveDevice(t *testing.T) {
 		Capabilities: []string{"telemetry", "shell", "terminal"},
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := devStore.CreateDevice(ctx, devices.CreateDeviceInput{
+		ID:        "macbook",
+		Name:      "MacBook Pro",
+		Kind:      devices.KindWorkstation,
+		OS:        "darwin",
+		Transport: devices.TransportWS,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	hub.SetDeviceStore(devStore)

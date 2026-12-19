@@ -69,12 +69,11 @@ func cloneDevice(d Device) Device {
 	return d
 }
 
-// EnsureSeedDevices ensures the local hub device exists and optionally seeds legacy
-// macbook and oppo-a58 devices with legacy_secret_allowed=true when OPSDECK_AGENT_SECRET is present.
-func (s *Store) EnsureSeedDevices(ctx context.Context, hubID, hubLabel string, legacyAgentSecretPresent bool) error {
+// EnsureSeedDevices ensures the local hub device exists.
+func (s *Store) EnsureSeedDevices(ctx context.Context, hubID, hubLabel string) error {
 	cleanHubID := SanitizeDeviceID(hubID)
 	if cleanHubID == "" {
-		cleanHubID = "neolite"
+		cleanHubID = "hub"
 	}
 	cleanHubLabel := strings.TrimSpace(hubLabel)
 	if cleanHubLabel == "" {
@@ -95,37 +94,6 @@ func (s *Store) EnsureSeedDevices(ctx context.Context, hubID, hubLabel string, l
 		Capabilities:    []string{"telemetry", "docker", "hostServices", "ports"},
 	}); err != nil {
 		return fmt.Errorf("seed hub device: %w", err)
-	}
-
-	if legacyAgentSecretPresent {
-		macAlert := false
-		if err := s.ensureDeviceIfMissing(ctx, CreateDeviceInput{
-			ID:                  "macbook",
-			Name:                "MacBook Pro",
-			Kind:                KindWorkstation,
-			OS:                  "darwin",
-			Transport:           TransportWS,
-			LegacySecretAllowed: true,
-			AlertOffline:        &macAlert,
-			DiskThresholdGB:     &hubThreshold,
-		}); err != nil {
-			return fmt.Errorf("seed legacy macbook: %w", err)
-		}
-
-		hpAlert := true
-		if err := s.ensureDeviceIfMissing(ctx, CreateDeviceInput{
-			ID:                  "oppo-a58",
-			Name:                "OPPO A58 Standby",
-			Kind:                KindStandby,
-			OS:                  "android",
-			Arch:                "arm64",
-			Transport:           TransportWS,
-			LegacySecretAllowed: true,
-			AlertOffline:        &hpAlert,
-			DiskThresholdGB:     &hubThreshold,
-		}); err != nil {
-			return fmt.Errorf("seed legacy oppo-a58: %w", err)
-		}
 	}
 
 	return nil

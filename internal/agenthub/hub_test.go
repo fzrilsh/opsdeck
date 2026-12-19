@@ -198,7 +198,7 @@ func TestVerifyAgentRequest(t *testing.T) {
 func TestPerDeviceTokenAuthTouchLastSeenAndDisconnect(t *testing.T) {
 	ctx := context.Background()
 	devStore := devices.NewStore(nil)
-	if err := devStore.EnsureSeedDevices(ctx, "neolite", "neolite", true); err != nil {
+	if err := devStore.EnsureSeedDevices(ctx, "neolite", "neolite"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := devStore.CreateDevice(ctx, devices.CreateDeviceInput{

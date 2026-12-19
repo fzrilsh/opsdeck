@@ -40,7 +40,7 @@ func (s *Server) ensureDeviceStore() *devices.Store {
 		if label == "" {
 			label = s.hubDeviceID()
 		}
-		_ = st.EnsureSeedDevices(context.Background(), s.hubDeviceID(), label, strings.TrimSpace(s.cfg.AgentSecret) != "")
+		_ = st.EnsureSeedDevices(context.Background(), s.hubDeviceID(), label)
 		s.devStore = st
 	}
 	return s.devStore

@@ -521,7 +521,7 @@ func main() {
 	}
 
 	devStore := devices.NewStore(pgDB)
-	if err := devStore.EnsureSeedDevices(ctx, cfg.HubDeviceID, cfg.HubDeviceLabel, cfg.AgentSecret != ""); err != nil {
+	if err := devStore.EnsureSeedDevices(ctx, cfg.HubDeviceID, cfg.HubDeviceLabel); err != nil {
 		log.Fatalf("device store seed failed: %v", err)
 	}
 	hub.SetDeviceStore(devStore)

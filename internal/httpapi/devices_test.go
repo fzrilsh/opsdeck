@@ -59,7 +59,7 @@ func TestDeviceLifecycleEnrollmentInstallersAndIntegrations(t *testing.T) {
 	authMgr := auth.NewManagerWithDataDir("123456", "sess-sec", dataDir)
 	hub := agenthub.NewHub("legacy-sec")
 	devStore := devices.NewStore(nil)
-	if err := devStore.EnsureSeedDevices(ctx, cfg.HubDeviceID, cfg.HubDeviceLabel, true); err != nil {
+	if err := devStore.EnsureSeedDevices(ctx, cfg.HubDeviceID, cfg.HubDeviceLabel); err != nil {
 		t.Fatal(err)
 	}
 	hub.SetDeviceStore(devStore)
@@ -211,7 +211,7 @@ func TestDeviceLifecycleEnrollmentInstallersAndIntegrations(t *testing.T) {
 	if err := json.Unmarshal(ovRec.Body.Bytes(), &ov); err != nil {
 		t.Fatal(err)
 	}
-	if ov.HubDeviceID != "neolite" || len(ov.Devices) < 3 || !ov.PrAutomation.Enabled {
+	if ov.HubDeviceID != "neolite" || len(ov.Devices) != 2 || !ov.PrAutomation.Enabled {
 		t.Fatalf("unexpected overview payload: hub=%q devices=%d prEnabled=%v", ov.HubDeviceID, len(ov.Devices), ov.PrAutomation.Enabled)
 	}
 
@@ -239,7 +239,7 @@ func TestDevicePTYTerminalAndVNCRoundtrip(t *testing.T) {
 	authMgr := auth.NewManagerWithDataDir("123456", "sess-sec", dataDir)
 	hub := agenthub.NewHub("test-sec")
 	devStore := devices.NewStore(nil)
-	_ = devStore.EnsureSeedDevices(ctx, "neolite", "neolite", true)
+	_ = devStore.EnsureSeedDevices(ctx, "neolite", "neolite")
 	_, _ = devStore.CreateDevice(ctx, devices.CreateDeviceInput{
 		ID:   "win-box",
 		Name: "Windows Box",
