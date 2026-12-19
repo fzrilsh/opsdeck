@@ -3,11 +3,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
 	"io/fs"
 	"math"
 	"net"
@@ -34,6 +37,27 @@ var (
 	procGlobalMemoryStatusEx = modKernel32Stats.NewProc("GlobalMemoryStatusEx")
 	procGetTickCount64       = modKernel32Stats.NewProc("GetTickCount64")
 	procGetVolumeInfoW       = modKernel32Stats.NewProc("GetVolumeInformationW")
+
+	modUser32Screen              = windows.NewLazySystemDLL("user32.dll")
+	procGetSystemMetrics         = modUser32Screen.NewProc("GetSystemMetrics")
+	procGetDC                    = modUser32Screen.NewProc("GetDC")
+	procReleaseDC                = modUser32Screen.NewProc("ReleaseDC")
+	procSetProcessDpiAwareCtx    = modUser32Screen.NewProc("SetProcessDpiAwarenessContext")
+	procSetProcessDPIAwareLegacy = modUser32Screen.NewProc("SetProcessDPIAware")
+
+	modGdi32Screen        = windows.NewLazySystemDLL("gdi32.dll")
+	procCreateCompatDC    = modGdi32Screen.NewProc("CreateCompatibleDC")
+	procDeleteDC          = modGdi32Screen.NewProc("DeleteDC")
+	procCreateCompatBmp   = modGdi32Screen.NewProc("CreateCompatibleBitmap")
+	procSelectObject      = modGdi32Screen.NewProc("SelectObject")
+	procDeleteObject      = modGdi32Screen.NewProc("DeleteObject")
+	procSetStretchBltMode = modGdi32Screen.NewProc("SetStretchBltMode")
+	procSetBrushOrgEx     = modGdi32Screen.NewProc("SetBrushOrgEx")
+	procBitBlt            = modGdi32Screen.NewProc("BitBlt")
+	procStretchBlt        = modGdi32Screen.NewProc("StretchBlt")
+	procGetDIBits         = modGdi32Screen.NewProc("GetDIBits")
+
+	winDPIOnce sync.Once
 )
 
 type winMemoryStatusEx struct {
@@ -1064,6 +1088,166 @@ func winStorageBreakdown(ctx context.Context, r *localToolRunner, rawArgs json.R
 	}), nil
 }
 
+const (
+	winSMCxScreen        = 0
+	winSMCyScreen        = 1
+	winSMXVirtualScreen  = 76
+	winSMYVirtualScreen  = 77
+	winSMCxVirtualScreen = 78
+	winSMCyVirtualScreen = 79
+	winHalftone          = 4
+	winSrcCopy           = 0x00CC0020
+	winCaptureBlt        = 0x40000000
+	winBIRGB             = 0
+	winDIBRGBColors      = 0
+)
+
+type winBitmapInfoHeader struct {
+	Size          uint32
+	Width         int32
+	Height        int32
+	Planes        uint16
+	BitCount      uint16
+	Compression   uint32
+	SizeImage     uint32
+	XPelsPerMeter int32
+	YPelsPerMeter int32
+	ClrUsed       uint32
+	ClrImportant  uint32
+}
+
+func ensureWinDPIAwareness() {
+	winDPIOnce.Do(func() {
+		// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+		if procSetProcessDpiAwareCtx.Find() == nil {
+			if r1, _, _ := procSetProcessDpiAwareCtx.Call(^uintptr(3)); r1 != 0 {
+				return
+			}
+		}
+		if procSetProcessDPIAwareLegacy.Find() == nil {
+			_, _, _ = procSetProcessDPIAwareLegacy.Call()
+		}
+	})
+}
+
+func captureWinScreenJPEG(maxWidth, quality int) ([]byte, int, int, error) {
+	ensureWinDPIAwareness()
+
+	x, _, _ := procGetSystemMetrics.Call(winSMXVirtualScreen)
+	y, _, _ := procGetSystemMetrics.Call(winSMYVirtualScreen)
+	srcW, _, _ := procGetSystemMetrics.Call(winSMCxVirtualScreen)
+	srcH, _, _ := procGetSystemMetrics.Call(winSMCyVirtualScreen)
+	// Signed conversion for negative multi-monitor coordinates.
+	srcX := int(int32(x))
+	srcY := int(int32(y))
+	w := int(int32(srcW))
+	h := int(int32(srcH))
+	if w <= 0 || h <= 0 {
+		srcX, srcY = 0, 0
+		pw, _, _ := procGetSystemMetrics.Call(winSMCxScreen)
+		ph, _, _ := procGetSystemMetrics.Call(winSMCyScreen)
+		w = int(int32(pw))
+		h = int(int32(ph))
+	}
+	if w <= 0 || h <= 0 {
+		return nil, 0, 0, errors.New("unable to query Windows screen dimensions (no active interactive desktop session?)")
+	}
+
+	outW, outH := w, h
+	if maxWidth > 0 && outW > maxWidth {
+		outW = maxWidth
+		outH = int(math.Round(float64(h) * (float64(maxWidth) / float64(w))))
+		if outH < 1 {
+			outH = 1
+		}
+	}
+
+	hdcScreen, _, err := procGetDC.Call(0)
+	if hdcScreen == 0 {
+		return nil, 0, 0, fmt.Errorf("GetDC failed: %v", err)
+	}
+	defer procReleaseDC.Call(0, hdcScreen)
+
+	hdcMem, _, err := procCreateCompatDC.Call(hdcScreen)
+	if hdcMem == 0 {
+		return nil, 0, 0, fmt.Errorf("CreateCompatibleDC failed: %v", err)
+	}
+	defer procDeleteDC.Call(hdcMem)
+
+	hBmp, _, err := procCreateCompatBmp.Call(hdcScreen, uintptr(outW), uintptr(outH))
+	if hBmp == 0 {
+		return nil, 0, 0, fmt.Errorf("CreateCompatibleBitmap failed: %v", err)
+	}
+	defer procDeleteObject.Call(hBmp)
+
+	oldObj, _, _ := procSelectObject.Call(hdcMem, hBmp)
+	if oldObj != 0 {
+		defer procSelectObject.Call(hdcMem, oldObj)
+	}
+
+	rop := uintptr(winSrcCopy | winCaptureBlt)
+	if outW != w || outH != h {
+		_, _, _ = procSetStretchBltMode.Call(hdcMem, winHalftone)
+		_, _, _ = procSetBrushOrgEx.Call(hdcMem, 0, 0, 0)
+		r1, _, bltErr := procStretchBlt.Call(
+			hdcMem, 0, 0, uintptr(outW), uintptr(outH),
+			hdcScreen, uintptr(srcX), uintptr(srcY), uintptr(w), uintptr(h),
+			rop,
+		)
+		if r1 == 0 {
+			return nil, 0, 0, fmt.Errorf("StretchBlt failed: %v", bltErr)
+		}
+	} else {
+		r1, _, bltErr := procBitBlt.Call(
+			hdcMem, 0, 0, uintptr(outW), uintptr(outH),
+			hdcScreen, uintptr(srcX), uintptr(srcY),
+			rop,
+		)
+		if r1 == 0 {
+			return nil, 0, 0, fmt.Errorf("BitBlt failed: %v", bltErr)
+		}
+	}
+
+	bih := winBitmapInfoHeader{
+		Size:        uint32(unsafe.Sizeof(winBitmapInfoHeader{})),
+		Width:       int32(outW),
+		Height:      -int32(outH), // negative height requests top-down DIB rows
+		Planes:      1,
+		BitCount:    32,
+		Compression: winBIRGB,
+	}
+	pix := make([]byte, outW*outH*4)
+	lines, _, dibErr := procGetDIBits.Call(
+		hdcMem,
+		hBmp,
+		0,
+		uintptr(outH),
+		uintptr(unsafe.Pointer(&pix[0])),
+		uintptr(unsafe.Pointer(&bih)),
+		winDIBRGBColors,
+	)
+	if lines == 0 {
+		return nil, 0, 0, fmt.Errorf("GetDIBits failed: %v", dibErr)
+	}
+
+	// Convert BGRA -> RGBA in place with opaque alpha.
+	for i := 0; i < len(pix); i += 4 {
+		pix[i], pix[i+2] = pix[i+2], pix[i]
+		pix[i+3] = 255
+	}
+
+	img := &image.RGBA{
+		Pix:    pix,
+		Stride: outW * 4,
+		Rect:   image.Rect(0, 0, outW, outH),
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, 0, 0, fmt.Errorf("JPEG encode failed: %w", err)
+	}
+	return buf.Bytes(), outW, outH, nil
+}
+
 func takeWinScreenshot(ctx context.Context, rawArgs json.RawMessage) (string, error) {
 	var p struct {
 		DelaySeconds int    `json:"delay_seconds"`
@@ -1083,58 +1267,12 @@ func takeWinScreenshot(ctx context.Context, rawArgs json.RawMessage) (string, er
 		}
 	}
 
-	jpgPath := filepath.Join(os.TempDir(), fmt.Sprintf("opsdeck_ss_%s.jpg", newJobID()))
-	defer os.Remove(jpgPath)
-
-	psScript := fmt.Sprintf(`
-Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
-$bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-$outW = $bmp.Width
-$outH = $bmp.Height
-$target = $bmp
-if ($bmp.Width -gt 1600) {
-  $outW = 1600
-  $outH = [int]([Math]::Round($bmp.Height * (1600.0 / $bmp.Width)))
-  $resized = New-Object System.Drawing.Bitmap $outW, $outH
-  $rg = [System.Drawing.Graphics]::FromImage($resized)
-  $rg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-  $rg.DrawImage($bmp, 0, 0, $outW, $outH)
-  $rg.Dispose()
-  $target = $resized
-}
-$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
-$ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
-$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, 78L)
-$target.Save('%s', $codec, $ep)
-if ($target -ne $bmp) { $target.Dispose() }
-$g.Dispose()
-$bmp.Dispose()
-Write-Output ("$outW,$outH")
-`, strings.ReplaceAll(jpgPath, `'`, `''`))
-
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(cctx, resolveWinPowerShell(), "-NoProfile", "-NonInteractive", "-Command", psScript).CombinedOutput()
+	jpgBytes, width, height, err := captureWinScreenJPEG(1600, 78)
 	if err != nil {
-		return "", fmt.Errorf("windows screenshot failed: %v (%s)", err, strings.TrimSpace(string(out)))
-	}
-
-	jpgBytes, err := os.ReadFile(jpgPath)
-	if err != nil {
-		return "", err
+		return "", fmt.Errorf("windows screenshot failed: %w", err)
 	}
 	if len(jpgBytes) == 0 || len(jpgBytes) > 3<<20 {
 		return "", fmt.Errorf("screenshot JPEG invalid or exceeds 3 MiB (%d bytes)", len(jpgBytes))
-	}
-
-	var width, height int
-	parts := strings.Split(strings.TrimSpace(string(out)), ",")
-	if len(parts) == 2 {
-		width, _ = strconv.Atoi(strings.TrimSpace(parts[0]))
-		height, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
 	}
 
 	caption := strings.TrimSpace(p.Caption)
