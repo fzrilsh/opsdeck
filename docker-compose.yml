@@ -1,0 +1,45 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: opsdeck-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: opsdeck
+      POSTGRES_USER: opsdeck
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-opsdeck}
+    volumes:
+      - opsdeck_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U opsdeck -d opsdeck"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  opsdeck:
+    build: .
+    container_name: opsdeck
+    restart: unless-stopped
+    pid: host
+    # 512m headroom for restic + rclone (with GOGC=20) during offsite backups.
+    mem_limit: 512m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      OPSDECK_DATA_DIR: /app/data
+      OPSDECK_AGENT_BIN_DIR: /app/agents
+      DATABASE_URL: postgres://opsdeck:${POSTGRES_PASSWORD:-opsdeck}@postgres:5432/opsdeck?sslmode=disable
+      TZ: UTC
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/app/data
+      # Optional: mount host directories read-only for disk scanning and backups.
+      # - /opt/services:/host-fs/services:ro
+      # - /var/log:/host-fs/var-log:ro
+
+volumes:
+  opsdeck_pgdata:
