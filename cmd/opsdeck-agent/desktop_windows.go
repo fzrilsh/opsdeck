@@ -52,6 +52,7 @@ var (
 	procGetCursorPos             = modUser32Screen.NewProc("GetCursorPos")
 	procSendInput                = modUser32Screen.NewProc("SendInput")
 	procGetWindowLongW           = modUser32Screen.NewProc("GetWindowLongW")
+	procMapVirtualKeyW           = modUser32Screen.NewProc("MapVirtualKeyW")
 
 	procQueryFullProcessImageNameW = modKernel32Stats.NewProc("QueryFullProcessImageNameW")
 	procGetCurrentThreadId         = modKernel32Stats.NewProc("GetCurrentThreadId")
@@ -104,8 +105,9 @@ const (
 	mouseEventHWheel  = 0x01000
 	mouseEventVDesk   = 0x4000
 	mouseEventAbs     = 0x8000
-	keyEventKeyUp     = 0x0002
-	keyEventUnicode   = 0x0004
+	keyEventExtendedKey = 0x0001
+	keyEventKeyUp       = 0x0002
+	keyEventUnicode     = 0x0004
 	wheelDelta        = 120
 	uiaMaxVisited     = 1500
 	uiaObserveTimeout = 2500 * time.Millisecond
@@ -1179,6 +1181,31 @@ func winKeyNameToVK(raw string) (vk uint16, isMod bool, ok bool) {
 	return 0, false, false
 }
 
+func isWinExtendedVK(vk uint16) bool {
+	switch vk {
+	case 0x21, 0x22, 0x23, 0x24, // PageUp, PageDown, End, Home
+		0x25, 0x26, 0x27, 0x28, // Left, Up, Right, Down
+		0x2D, 0x2E, // Insert, Delete
+		0x5B, 0x5C, // VK_LWIN, VK_RWIN
+		0xA3, 0xA5: // VK_RCONTROL, VK_RMENU
+		return true
+	default:
+		return false
+	}
+}
+
+func makeWinVKInput(vk uint16, keyUp bool) winInput {
+	scan, _, _ := procMapVirtualKeyW.Call(uintptr(vk), 0)
+	flags := uint32(0)
+	if isWinExtendedVK(vk) {
+		flags |= keyEventExtendedKey
+	}
+	if keyUp {
+		flags |= keyEventKeyUp
+	}
+	return makeWinKeyInput(vk, uint16(scan), flags)
+}
+
 func (b *windowsDesktopBackend) KeyChord(chord []string) error {
 	if len(chord) == 0 {
 		return errors.New("empty key chord")
@@ -1198,26 +1225,48 @@ func (b *windowsDesktopBackend) KeyChord(chord []string) error {
 			hasMain = true
 		}
 	}
-	inputs := make([]winInput, 0, len(mods)*2+2)
-	for _, m := range mods {
-		inputs = append(inputs, makeWinKeyInput(m, 0, 0))
+
+	// Step modifiers, main key, and releases with short delays so Explorer shell
+	// hotkeys (Win+D, Win+M, Win+R, Alt+Tab) register reliably.
+	if len(mods) > 0 {
+		downMods := make([]winInput, 0, len(mods))
+		for _, m := range mods {
+			downMods = append(downMods, makeWinVKInput(m, false))
+		}
+		if err := sendWinInputs(downMods); err != nil {
+			return err
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	if hasMain {
-		inputs = append(inputs, makeWinKeyInput(mainKey, 0, 0), makeWinKeyInput(mainKey, 0, keyEventKeyUp))
+		if err := sendWinInputs([]winInput{makeWinVKInput(mainKey, false)}); err != nil {
+			return err
+		}
+		time.Sleep(25 * time.Millisecond)
+		if err := sendWinInputs([]winInput{makeWinVKInput(mainKey, true)}); err != nil {
+			return err
+		}
 	}
-	for i := len(mods) - 1; i >= 0; i-- {
-		inputs = append(inputs, makeWinKeyInput(mods[i], 0, keyEventKeyUp))
+	if len(mods) > 0 {
+		time.Sleep(25 * time.Millisecond)
+		upMods := make([]winInput, 0, len(mods))
+		for i := len(mods) - 1; i >= 0; i-- {
+			upMods = append(upMods, makeWinVKInput(mods[i], true))
+		}
+		if err := sendWinInputs(upMods); err != nil {
+			return err
+		}
 	}
-	return sendWinInputs(inputs)
+	return nil
 }
 
 func (b *windowsDesktopBackend) ReleaseModifiers() {
 	_ = sendWinInputs([]winInput{
-		makeWinKeyInput(0x11, 0, keyEventKeyUp), // VK_CONTROL
-		makeWinKeyInput(0x10, 0, keyEventKeyUp), // VK_SHIFT
-		makeWinKeyInput(0x12, 0, keyEventKeyUp), // VK_MENU
-		makeWinKeyInput(0x5B, 0, keyEventKeyUp), // VK_LWIN
-		makeWinKeyInput(0x5C, 0, keyEventKeyUp), // VK_RWIN
+		makeWinVKInput(0x11, true), // VK_CONTROL
+		makeWinVKInput(0x10, true), // VK_SHIFT
+		makeWinVKInput(0x12, true), // VK_MENU
+		makeWinVKInput(0x5B, true), // VK_LWIN
+		makeWinVKInput(0x5C, true), // VK_RWIN
 	})
 }
 

@@ -159,3 +159,16 @@ func TestFindMatchingShortcutInDirs(t *testing.T) {
 		t.Fatalf("expected no shortcut match")
 	}
 }
+
+func TestIsWinExtendedVK(t *testing.T) {
+	for _, vk := range []uint16{0x5B, 0x5C, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0xA3, 0xA5} {
+		if !isWinExtendedVK(vk) {
+			t.Fatalf("expected VK 0x%x to be extended", vk)
+		}
+	}
+	for _, vk := range []uint16{'D', 'A', 0x11, 0x10, 0x12, 0x0D, 0x1B} {
+		if isWinExtendedVK(vk) {
+			t.Fatalf("expected VK 0x%x not to be extended", vk)
+		}
+	}
+}
