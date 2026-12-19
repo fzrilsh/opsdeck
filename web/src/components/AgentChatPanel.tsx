@@ -4,6 +4,7 @@ import {
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
@@ -19,7 +20,10 @@ import {
   listAgentSessions,
   streamAgentMessage,
   uploadAgentFiles,
+  type AgentChatMention,
 } from '../lib/agentApi';
+import { fetchDevices } from '../lib/api';
+import { formatOsLabel } from '../lib/format';
 import { VoiceCallClient, type VoiceCallState } from '../lib/voiceCall';
 import type {
   AgentConfirmationRequest,
@@ -31,6 +35,7 @@ import type {
   AgentToolCall,
   DesktopMode,
   DesktopTargetHighlight,
+  ManagedDevice,
 } from '../lib/types';
 import { AgentConfirmDialog } from './AgentConfirmDialog';
 import { AgentSettingsDialog } from './AgentSettingsDialog';
@@ -202,6 +207,43 @@ function MediaAttachmentList({ attachments }: { attachments?: AgentMediaAttachme
   );
 }
 
+interface MentionCandidate extends AgentChatMention {
+  key: string;
+  subtitle: string;
+  online: boolean;
+  meta: string;
+}
+
+const MENTION_TRIGGER_RE = /(?:^|\s)@([A-Za-z0-9._-]*)$/;
+const MENTION_TOKEN_RE = /(@[A-Za-z0-9][A-Za-z0-9._-]*)/g;
+
+function findMentionTrigger(text: string, caret: number): { start: number; end: number; query: string } | null {
+  const before = text.slice(0, caret);
+  const match = MENTION_TRIGGER_RE.exec(before);
+  if (!match) return null;
+  const query = match[1] ?? '';
+  const start = caret - query.length - 1;
+  if (start < 0 || text[start] !== '@') return null;
+  return { start, end: caret, query };
+}
+
+function renderUserMessageWithMentions(content: string) {
+  const parts = content.split(MENTION_TOKEN_RE);
+  return parts.map((part, idx) => {
+    if (part.startsWith('@') && part.length > 1 && /^[A-Za-z0-9._-]+$/.test(part.slice(1))) {
+      return (
+        <span
+          key={idx}
+          className="inline-block rounded bg-[#5e6ad2]/15 border border-[#5e6ad2]/35 px-1 py-0.5 font-mono text-[12px] leading-tight text-[#b3beff]"
+        >
+          {part}
+        </span>
+      );
+    }
+    return part;
+  });
+}
+
 export const AgentChatPanel = forwardRef<AgentChatPanelHandle, AgentChatPanelProps>(function AgentChatPanel(
   {
     variant = 'full',
@@ -230,6 +272,10 @@ export const AgentChatPanel = forwardRef<AgentChatPanelHandle, AgentChatPanelPro
   const [sessionsDrawerOpen, setSessionsDrawerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [input, setInput] = useState('');
+  const [mentionDevices, setMentionDevices] = useState<ManagedDevice[]>([]);
+  const [mentionRange, setMentionRange] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [selectedMentions, setSelectedMentions] = useState<AgentChatMention[]>([]);
   const [pendingFiles, setPendingFiles] = useState<PendingAttachmentFile[]>([]);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [sending, setSending] = useState(false);
@@ -267,6 +313,8 @@ export const AgentChatPanel = forwardRef<AgentChatPanelHandle, AgentChatPanelPro
   const programmaticScrollTimerRef = useRef<number | null>(null);
   const flowToastTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const mentionFetchedAtRef = useRef<number>(0);
   const pendingFilesRef = useRef<PendingAttachmentFile[]>([]);
   const voiceClientRef = useRef<VoiceCallClient | null>(null);
   const initialSessionIdRef = useRef(initialSessionId);
@@ -766,10 +814,169 @@ export const AgentChatPanel = forwardRef<AgentChatPanelHandle, AgentChatPanelPro
     }
   };
 
+  const refreshMentionDevices = useCallback(async (force = false) => {
+    const now = Date.now();
+    if (!force && mentionFetchedAtRef.current > 0 && now - mentionFetchedAtRef.current < 30_000) {
+      return;
+    }
+    mentionFetchedAtRef.current = now;
+    try {
+      const list = await fetchDevices();
+      setMentionDevices(list);
+    } catch {
+      mentionFetchedAtRef.current = 0;
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshMentionDevices(true);
+  }, [refreshMentionDevices]);
+
+  const mentionCandidates = useMemo(() => {
+    const devices: MentionCandidate[] = [];
+    const containers: MentionCandidate[] = [];
+    const q = (mentionRange?.query ?? '').trim().toLowerCase();
+
+    for (const dev of mentionDevices) {
+      const hay = `${dev.id} ${dev.name} ${dev.os} ${dev.kind}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        devices.push({
+          key: `device:${dev.id}`,
+          kind: 'device',
+          id: dev.id,
+          label: dev.name,
+          deviceId: dev.id,
+          subtitle: `@${dev.id}`,
+          online: dev.online,
+          meta: formatOsLabel(dev.os),
+        });
+      }
+      for (const c of dev.docker?.containers ?? []) {
+        const chay = `${c.name} ${c.service || ''} ${c.project || ''} ${dev.id} ${dev.name}`.toLowerCase();
+        if (!q || chay.includes(q)) {
+          containers.push({
+            key: `container:${dev.id}:${c.name}`,
+            kind: 'container',
+            id: c.name,
+            label: c.name,
+            deviceId: dev.id,
+            subtitle: dev.name || dev.id,
+            online: c.state === 'running',
+            meta: c.state,
+          });
+        }
+      }
+    }
+
+    const cappedDevices = devices.slice(0, 8);
+    const cappedContainers = containers.slice(0, 12);
+    return {
+      devices: cappedDevices,
+      containers: cappedContainers,
+      flat: [...cappedDevices, ...cappedContainers],
+    };
+  }, [mentionDevices, mentionRange?.query]);
+
+  useEffect(() => {
+    if (mentionIndex >= mentionCandidates.flat.length) {
+      setMentionIndex(0);
+    }
+  }, [mentionCandidates.flat.length, mentionIndex]);
+
+  const syncMentionTrigger = useCallback(
+    (nextText: string, caret: number) => {
+      const found = findMentionTrigger(nextText, caret);
+      setMentionRange(found);
+      if (found) {
+        setMentionIndex(0);
+        void refreshMentionDevices(false);
+      }
+    },
+    [refreshMentionDevices],
+  );
+
+  const insertMention = useCallback(
+    (candidate: MentionCandidate) => {
+      if (!mentionRange) return;
+      const before = input.slice(0, mentionRange.start);
+      const after = input.slice(mentionRange.end);
+      const token = `@${candidate.id}`;
+      const spacer = after.startsWith(' ') ? '' : ' ';
+      const next = `${before}${token}${spacer}${after}`;
+      const nextCaret = before.length + token.length + spacer.length;
+      setInput(next);
+      setMentionRange(null);
+      setMentionIndex(0);
+      setSelectedMentions((prev) => {
+        const exists = prev.some(
+          (m) => m.kind === candidate.kind && m.id === candidate.id && (m.deviceId ?? '') === (candidate.deviceId ?? ''),
+        );
+        if (exists) return prev;
+        return [
+          ...prev,
+          {
+            kind: candidate.kind,
+            id: candidate.id,
+            label: candidate.label,
+            deviceId: candidate.deviceId,
+          },
+        ];
+      });
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+    },
+    [input, mentionRange],
+  );
+
+  const resolveOutgoingMentions = useCallback(
+    (text: string): AgentChatMention[] => {
+      const result: AgentChatMention[] = [];
+      const seen = new Set<string>();
+      const pushUnique = (m: AgentChatMention) => {
+        const key = `${m.kind}:${(m.deviceId ?? '').toLowerCase()}:${m.id.toLowerCase()}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        result.push(m);
+      };
+
+      const rawTokens = new Set<string>();
+      let match: RegExpExecArray | null;
+      const re = new RegExp(MENTION_TOKEN_RE.source, 'g');
+      while ((match = re.exec(text)) !== null) {
+        rawTokens.add(match[1].slice(1).toLowerCase());
+      }
+      if (rawTokens.size === 0) return [];
+
+      for (const m of selectedMentions) {
+        if (rawTokens.has(m.id.toLowerCase())) {
+          pushUnique(m);
+        }
+      }
+      for (const dev of mentionDevices) {
+        if (rawTokens.has(dev.id.toLowerCase())) {
+          pushUnique({ kind: 'device', id: dev.id, label: dev.name, deviceId: dev.id });
+        }
+        for (const c of dev.docker?.containers ?? []) {
+          if (rawTokens.has(c.name.toLowerCase())) {
+            pushUnique({ kind: 'container', id: c.name, label: c.name, deviceId: dev.id });
+          }
+        }
+      }
+      return result.slice(0, 12);
+    },
+    [mentionDevices, selectedMentions],
+  );
+
   const sendPromptText = async (rawText: string, includePending = true) => {
     const text = rawText.trim();
     const filesToUpload = includePending ? pendingFilesRef.current : [];
     if ((!text && filesToUpload.length === 0) || sending) return;
+    const outgoingMentions = resolveOutgoingMentions(text);
     setErrorMsg(null);
     cancelProgrammaticScroll();
     pinnedToBottomRef.current = true;
@@ -793,6 +1000,9 @@ export const AgentChatPanel = forwardRef<AgentChatPanelHandle, AgentChatPanelPro
       setPendingFiles([]);
     }
     setInput('');
+    setMentionRange(null);
+    setMentionIndex(0);
+    setSelectedMentions([]);
     setSending(true);
     setWaitingDetail(null);
     setPhaseLabel(filesToUpload.length > 0 ? 'Uploading files...' : 'Starting...');
@@ -894,6 +1104,7 @@ export const AgentChatPanel = forwardRef<AgentChatPanelHandle, AgentChatPanelPro
         attachmentIds,
         desktopMode,
         activeDeviceId,
+        outgoingMentions,
       );
     } catch (err) {
       if (!uploadedOk && filesToUpload.length > 0) {
@@ -1466,7 +1677,7 @@ export const AgentChatPanel = forwardRef<AgentChatPanelHandle, AgentChatPanelPro
 
                       {msg.content &&
                         (isUser ? (
-                          <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                          <div className="whitespace-pre-wrap break-words">{renderUserMessageWithMentions(msg.content)}</div>
                         ) : (
                           <ChatMarkdown content={msg.content} />
                         ))}
@@ -1599,10 +1810,92 @@ export const AgentChatPanel = forwardRef<AgentChatPanelHandle, AgentChatPanelPro
             e.preventDefault();
             void sendPromptText(input);
           }}
-          className={`border-t border-[#23252a] bg-[#0f1011] flex flex-col gap-2 shrink-0 ${
+          className={`relative border-t border-[#23252a] bg-[#0f1011] flex flex-col gap-2 shrink-0 ${
             isSidebar ? 'p-2' : 'p-2.5 sm:p-3'
           }`}
         >
+          {mentionRange && mentionCandidates.flat.length > 0 && (
+            <div
+              role="listbox"
+              aria-label="Mention devices or Docker containers"
+              className="absolute bottom-full left-2 right-2 mb-1.5 z-30 max-h-60 overflow-y-auto rounded-lg border border-[#2c2e33] bg-[#141516] py-1 shadow-xl"
+            >
+              {mentionCandidates.devices.length > 0 && (
+                <div>
+                  <div className="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-[#62666d]">
+                    Devices
+                  </div>
+                  {mentionCandidates.devices.map((item, idx) => {
+                    const active = idx === mentionIndex;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          insertMention(item);
+                        }}
+                        onMouseEnter={() => setMentionIndex(idx)}
+                        className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[12px] transition-colors ${
+                          active ? 'bg-[#1c1c1f] text-[#f7f8f8]' : 'text-[#d0d6e0] hover:bg-[#1c1c1f]/70'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span
+                            className={`size-2 shrink-0 rounded-full ${item.online ? 'bg-[#27a644]' : 'bg-[#62666d]'}`}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate font-medium">{item.label}</span>
+                          <span className="truncate font-mono text-[11px] text-[#8a8f98]">{item.subtitle}</span>
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-[#62666d]">{item.meta}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {mentionCandidates.containers.length > 0 && (
+                <div>
+                  <div className="mt-1 border-t border-[#23252a] px-2.5 pb-1 pt-1.5 text-[10px] font-medium uppercase tracking-wider text-[#62666d]">
+                    Containers
+                  </div>
+                  {mentionCandidates.containers.map((item, localIdx) => {
+                    const idx = mentionCandidates.devices.length + localIdx;
+                    const active = idx === mentionIndex;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          insertMention(item);
+                        }}
+                        onMouseEnter={() => setMentionIndex(idx)}
+                        className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[12px] transition-colors ${
+                          active ? 'bg-[#1c1c1f] text-[#f7f8f8]' : 'text-[#d0d6e0] hover:bg-[#1c1c1f]/70'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span
+                            className={`size-2 shrink-0 rounded-full ${item.online ? 'bg-[#27a644]' : 'bg-[#eb5757]'}`}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate font-mono text-[12px]">{item.label}</span>
+                        </span>
+                        <span className="shrink-0 rounded border border-[#23252a] bg-[#0f1011] px-1.5 py-0.5 text-[10px] text-[#8a8f98]">
+                          {item.subtitle}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
           {pendingFiles.length > 0 && (
             <div className="flex flex-wrap gap-1.5" aria-label="Pending attachments">
               {pendingFiles.map((item) => (
@@ -1665,17 +1958,54 @@ export const AgentChatPanel = forwardRef<AgentChatPanelHandle, AgentChatPanelPro
               <IconPaperclip className="size-4" />
             </button>
             <textarea
+              ref={textareaRef}
               rows={1}
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                const caret = e.target.selectionStart ?? val.length;
+                setInput(val);
+                syncMentionTrigger(val, caret);
+              }}
+              onClick={(e) => {
+                const el = e.currentTarget;
+                syncMentionTrigger(el.value, el.selectionStart ?? el.value.length);
+              }}
               onPaste={handlePaste}
               onKeyDown={(e) => {
+                const popoverOpen = Boolean(mentionRange) && mentionCandidates.flat.length > 0;
+                if (popoverOpen) {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setMentionIndex((prev) => (prev + 1) % mentionCandidates.flat.length);
+                    return;
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setMentionIndex((prev) => (prev - 1 + mentionCandidates.flat.length) % mentionCandidates.flat.length);
+                    return;
+                  }
+                  if (e.key === 'Enter' || e.key === 'Tab') {
+                    e.preventDefault();
+                    insertMention(mentionCandidates.flat[mentionIndex] ?? mentionCandidates.flat[0]);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setMentionRange(null);
+                    return;
+                  }
+                }
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
                   void sendPromptText(input);
                 }
               }}
-              placeholder={isSidebar ? `Instruct ${activeDeviceName || 'device'}...` : 'Message Agent...'}
+              placeholder={
+                isSidebar
+                  ? `Instruct ${activeDeviceName || 'device'}... (@ to mention)`
+                  : 'Message Agent... (type @ to mention a device or container)'
+              }
               className="flex-1 min-w-0 min-h-[44px] max-h-32 resize-y rounded-lg border border-[#23252a] bg-[#08090a] px-3 py-2.5 text-base md:text-[13px] text-[#f7f8f8] placeholder:text-[#62666d] placeholder:truncate focus:border-[#5e6ad2] focus:outline-none"
             />
             {sending ? (

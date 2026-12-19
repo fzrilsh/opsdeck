@@ -139,6 +139,13 @@ export async function uploadAgentFiles(files: File[], signal?: AbortSignal): Pro
   return data.attachments ?? [];
 }
 
+export interface AgentChatMention {
+  kind: 'device' | 'container';
+  id: string;
+  label: string;
+  deviceId?: string;
+}
+
 export async function streamAgentMessage(
   sessionId: string,
   content: string,
@@ -148,6 +155,7 @@ export async function streamAgentMessage(
   attachmentIds?: string[],
   desktopMode?: DesktopMode,
   activeDeviceId?: string,
+  mentions?: AgentChatMention[],
 ): Promise<void> {
   const res = await fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}/messages`, {
     method: 'POST',
@@ -162,6 +170,7 @@ export async function streamAgentMessage(
       ...(attachmentIds && attachmentIds.length > 0 ? { attachmentIds } : {}),
       ...(desktopMode ? { desktopMode } : {}),
       ...(activeDeviceId ? { activeDeviceId } : {}),
+      ...(mentions && mentions.length > 0 ? { mentions } : {}),
     }),
     signal,
   });

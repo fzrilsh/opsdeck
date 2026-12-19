@@ -1012,3 +1012,55 @@ func TestGoogleSSEMidStreamErrorAndAbnormalFinishRecovery(t *testing.T) {
 		t.Fatalf("expected error on mid-stream SSE error frame, got nil")
 	}
 }
+
+func TestChatMentionResolutionAndContextInjection(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	orch := NewOrchestrator(store, nil, NewMemoryManager(store, nil), NewToolRegistry(), nil, nil)
+
+	// 1. Single @device mention overrides fallback activeDeviceID.
+	singleDev := sanitizeMentions([]ChatMention{
+		{Kind: "device", ID: "test-windows", Label: "Windows PC"},
+		{Kind: "device", ID: "test-windows", Label: "dup"},
+		{Kind: "invalid", ID: "ignored"},
+	})
+	if len(singleDev) != 1 {
+		t.Fatalf("expected 1 sanitized mention, got %+v", singleDev)
+	}
+	if eff := resolveMentionEffectiveDeviceID(singleDev, "macbook"); eff != "test-windows" {
+		t.Fatalf("expected effective device test-windows, got %q", eff)
+	}
+	sysDev := orch.buildSystemPromptWithMentions(nil, nil, DesktopModeAutoSafe, "", "test-windows", singleDev)
+	if !strings.Contains(sysDev, "User-referenced targets (@mentions):") || !strings.Contains(sysDev, `device_id="test-windows"`) {
+		t.Fatalf("expected @device mention context in system prompt, got:\n%s", sysDev)
+	}
+
+	// 2. Single @container mention resolves hosting deviceId.
+	singleCtr := sanitizeMentions([]ChatMention{
+		{Kind: "container", ID: "infra-postgres-1", Label: "infra-postgres-1", DeviceID: "neolite"},
+	})
+	if eff := resolveMentionEffectiveDeviceID(singleCtr, "macbook"); eff != "neolite" {
+		t.Fatalf("expected container host neolite as effective device, got %q", eff)
+	}
+	sysCtr := orch.buildSystemPromptWithMentions(nil, nil, DesktopModeAutoSafe, "", "neolite", singleCtr)
+	if !strings.Contains(sysCtr, `Docker Container `+"`@infra-postgres-1`"+` (name="infra-postgres-1", device_id="neolite")`) {
+		t.Fatalf("expected @container mention context in system prompt, got:\n%s", sysCtr)
+	}
+
+	// 3. Multi-device @mentions keep fallback activeDeviceID instead of forcing one device.
+	multi := sanitizeMentions([]ChatMention{
+		{Kind: "device", ID: "macbook", Label: "MacBook"},
+		{Kind: "container", ID: "infra-postgres-1", DeviceID: "neolite"},
+	})
+	if eff := resolveMentionEffectiveDeviceID(multi, "macbook"); eff != "macbook" {
+		t.Fatalf("expected fallback macbook for multi-device mentions, got %q", eff)
+	}
+	sysMulti := orch.buildSystemPromptWithMentions(nil, nil, DesktopModeAutoSafe, "", "macbook", multi)
+	if !strings.Contains(sysMulti, `device_id="macbook"`) || !strings.Contains(sysMulti, `device_id="neolite"`) {
+		t.Fatalf("expected both mentioned devices in system prompt, got:\n%s", sysMulti)
+	}
+}

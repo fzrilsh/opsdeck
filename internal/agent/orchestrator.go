@@ -311,6 +311,81 @@ func (o *Orchestrator) RunChatTurn(
 	return o.RunChatTurnWithDevice(ctx, sessionID, userText, tierChoice, attachmentIDs, desktopMode, "", emit)
 }
 
+// ChatMention represents a structured @mention passed from the chat composer.
+type ChatMention struct {
+	Kind     string `json:"kind"`               // "device" | "container"
+	ID       string `json:"id"`                 // device ID or container name
+	Label    string `json:"label,omitempty"`
+	DeviceID string `json:"deviceId,omitempty"` // hosting device ID
+}
+
+func sanitizeMentions(raw []ChatMention) []ChatMention {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]ChatMention, 0, len(raw))
+	for _, m := range raw {
+		kind := strings.ToLower(strings.TrimSpace(m.Kind))
+		if kind != "device" && kind != "container" {
+			continue
+		}
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			continue
+		}
+		deviceID := strings.TrimSpace(m.DeviceID)
+		if kind == "device" && deviceID == "" {
+			deviceID = id
+		}
+		label := strings.TrimSpace(m.Label)
+		if label == "" {
+			label = id
+		}
+		key := kind + ":" + strings.ToLower(deviceID) + ":" + strings.ToLower(id)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, ChatMention{
+			Kind:     kind,
+			ID:       id,
+			Label:    label,
+			DeviceID: deviceID,
+		})
+		if len(out) >= 12 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func resolveMentionEffectiveDeviceID(mentions []ChatMention, fallback string) string {
+	uniq := make(map[string]string, len(mentions))
+	for _, m := range mentions {
+		target := strings.TrimSpace(m.DeviceID)
+		if m.Kind == "device" && target == "" {
+			target = strings.TrimSpace(m.ID)
+		}
+		if target == "" {
+			continue
+		}
+		low := strings.ToLower(target)
+		if _, exists := uniq[low]; !exists {
+			uniq[low] = target
+		}
+	}
+	if len(uniq) == 1 {
+		for _, id := range uniq {
+			return id
+		}
+	}
+	return strings.TrimSpace(fallback)
+}
+
 func (o *Orchestrator) RunChatTurnWithDevice(
 	ctx context.Context,
 	sessionID string,
@@ -321,7 +396,21 @@ func (o *Orchestrator) RunChatTurnWithDevice(
 	activeDeviceID string,
 	emit func(StreamEvent),
 ) (Message, error) {
-	return o.runTurn(ctx, sessionID, userText, tierChoice, attachmentIDs, desktopMode, activeDeviceID, false, emit, nil)
+	return o.RunChatTurnWithMentions(ctx, sessionID, userText, tierChoice, attachmentIDs, desktopMode, activeDeviceID, nil, emit)
+}
+
+func (o *Orchestrator) RunChatTurnWithMentions(
+	ctx context.Context,
+	sessionID string,
+	userText string,
+	tierChoice string,
+	attachmentIDs []string,
+	desktopMode string,
+	activeDeviceID string,
+	mentions []ChatMention,
+	emit func(StreamEvent),
+) (Message, error) {
+	return o.runTurn(ctx, sessionID, userText, tierChoice, attachmentIDs, desktopMode, activeDeviceID, mentions, false, emit, nil)
 }
 
 func (o *Orchestrator) RunVoiceTurn(
@@ -332,7 +421,7 @@ func (o *Orchestrator) RunVoiceTurn(
 	emit func(StreamEvent),
 	onSentence func(seq int, sentence string, isFinal bool),
 ) (Message, error) {
-	return o.runTurn(ctx, sessionID, userText, tierChoice, nil, DesktopModeAutoSafe, "", true, emit, onSentence)
+	return o.runTurn(ctx, sessionID, userText, tierChoice, nil, DesktopModeAutoSafe, "", nil, true, emit, onSentence)
 }
 
 func (o *Orchestrator) resolveTargetDeviceOS(ctx context.Context, activeDeviceID string) string {
@@ -388,6 +477,7 @@ func (o *Orchestrator) runTurn(
 	attachmentIDs []string,
 	desktopMode string,
 	activeDeviceID string,
+	mentions []ChatMention,
 	voiceMode bool,
 	emit func(StreamEvent),
 	onSentence func(seq int, sentence string, isFinal bool),
@@ -410,9 +500,12 @@ func (o *Orchestrator) runTurn(
 		return Message{}, errors.New("message content or attachment is required")
 	}
 
+	cleanMentions := sanitizeMentions(mentions)
+	effectiveDeviceID := resolveMentionEffectiveDeviceID(cleanMentions, activeDeviceID)
+
 	turnCtx, cancelTurn := context.WithCancel(ctx)
-	if strings.TrimSpace(activeDeviceID) != "" {
-		turnCtx = withActiveDeviceID(turnCtx, activeDeviceID)
+	if effectiveDeviceID != "" {
+		turnCtx = withActiveDeviceID(turnCtx, effectiveDeviceID)
 	}
 	defer cancelTurn()
 	runID := o.registerActiveTurn(sessionID, cancelTurn)
@@ -479,7 +572,7 @@ func (o *Orchestrator) runTurn(
 	emit(StreamEvent{Type: "status", Data: map[string]string{"phase": "context"}})
 
 	memories, _ := o.memory.Search(turnCtx, searchSeed, 3)
-	targetOS := o.resolveTargetDeviceOS(turnCtx, activeDeviceID)
+	targetOS := o.resolveTargetDeviceOS(turnCtx, effectiveDeviceID)
 	var matchedFlows []DesktopFlow
 	if o.flows != nil {
 		candidates, _ := o.flows.Search(turnCtx, searchSeed, 6)
@@ -495,7 +588,7 @@ func (o *Orchestrator) runTurn(
 	}
 	cfg := LoadConfigSnapshot(o.store)
 	dState := newDesktopTurnState(desktopMode)
-	systemPrompt := o.buildSystemPromptWithDevice(memories, matchedFlows, dState.mode, cfg.SystemInstructions, activeDeviceID)
+	systemPrompt := o.buildSystemPromptWithMentions(memories, matchedFlows, dState.mode, cfg.SystemInstructions, effectiveDeviceID, cleanMentions)
 	if voiceMode {
 		systemPrompt += "\nVoice call mode active:\n" +
 			"- Reply in natural, conversational Bahasa Indonesia (or match the user's language) in 1 to 2 short sentences.\n" +
@@ -1468,6 +1561,77 @@ func (o *Orchestrator) buildSystemPromptWithFlows(memories []MemoryRecord, flows
 }
 
 func (o *Orchestrator) buildSystemPromptWithDevice(memories []MemoryRecord, flows []DesktopFlow, desktopMode string, customInstructions string, activeDeviceID string) string {
+	return o.buildSystemPromptWithMentions(memories, flows, desktopMode, customInstructions, activeDeviceID, nil)
+}
+
+func (o *Orchestrator) appendMentionContext(b *strings.Builder, mentions []ChatMention) {
+	if len(mentions) == 0 {
+		return
+	}
+	devByID := make(map[string]devices.Device)
+	if o.devStore != nil {
+		if devs, err := o.devStore.ListDevices(context.Background()); err == nil {
+			for _, d := range devs {
+				devByID[strings.ToLower(d.ID)] = d
+			}
+		}
+	}
+
+	b.WriteString("\nUser-referenced targets (@mentions):\n")
+	for _, m := range mentions {
+		switch m.Kind {
+		case "device":
+			id := m.ID
+			label := m.Label
+			osName := ""
+			status := "unknown"
+			var caps []string
+			if d, ok := devByID[strings.ToLower(id)]; ok {
+				id = d.ID
+				if d.Name != "" {
+					label = d.Name
+				}
+				osName = d.OS
+				caps = d.Capabilities
+				if d.Transport == devices.TransportLocal {
+					status = "online"
+				} else if o.hub != nil && o.hub.DeviceStatus(d.ID).Connected {
+					status = "online"
+				} else {
+					status = "offline"
+				}
+			} else if o.hub != nil {
+				if o.hub.DeviceStatus(id).Connected {
+					status = "online"
+				} else {
+					status = "offline"
+				}
+			}
+			if o.hub != nil {
+				if reg := o.hub.GetDeviceRegistration(id); reg != nil {
+					if reg.OS != "" {
+						osName = reg.OS
+					}
+					if len(reg.Capabilities) > 0 {
+						caps = reg.Capabilities
+					}
+				}
+			}
+			b.WriteString(fmt.Sprintf("- Device `@%s` (device_id=%q, name=%q, os=%q, status=%s, caps=%v)\n",
+				id, id, label, osName, status, caps))
+		case "container":
+			hostID := strings.TrimSpace(m.DeviceID)
+			if hostID != "" {
+				b.WriteString(fmt.Sprintf("- Docker Container `@%s` (name=%q, device_id=%q)\n", m.ID, m.ID, hostID))
+			} else {
+				b.WriteString(fmt.Sprintf("- Docker Container `@%s` (name=%q)\n", m.ID, m.ID))
+			}
+		}
+	}
+	b.WriteString("Use these exact `device_id` and container `name` values directly when calling tools (do not call `list_devices` or `list_containers` first unless you need extra unmentioned targets).\n")
+}
+
+func (o *Orchestrator) buildSystemPromptWithMentions(memories []MemoryRecord, flows []DesktopFlow, desktopMode string, customInstructions string, activeDeviceID string, mentions []ChatMention) string {
 	hubID := strings.TrimSpace(o.hubDeviceID)
 	if hubID == "" {
 		hubID = "neolite"
@@ -1500,6 +1664,7 @@ func (o *Orchestrator) buildSystemPromptWithDevice(memories []MemoryRecord, flow
 	if strings.TrimSpace(activeDeviceID) != "" {
 		b.WriteString(fmt.Sprintf("- Active device in UI context: `%s` (default target when user does not name another device)\n", strings.TrimSpace(activeDeviceID)))
 	}
+	o.appendMentionContext(&b, mentions)
 	seen := make(map[string]bool)
 	if o.devStore != nil {
 		if devs, err := o.devStore.ListDevices(context.Background()); err == nil {

@@ -392,11 +392,12 @@ func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PathValue("id")
 	var body struct {
-		Content        string   `json:"content"`
-		Tier           string   `json:"tier"`
-		AttachmentIDs  []string `json:"attachmentIds"`
-		DesktopMode    string   `json:"desktopMode"`
-		ActiveDeviceID string   `json:"activeDeviceId"`
+		Content        string        `json:"content"`
+		Tier           string        `json:"tier"`
+		AttachmentIDs  []string      `json:"attachmentIds"`
+		DesktopMode    string        `json:"desktopMode"`
+		ActiveDeviceID string        `json:"activeDeviceId"`
+		Mentions       []ChatMention `json:"mentions"`
 	}
 	if err := readJSON(w, r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid request body.")
@@ -417,7 +418,7 @@ func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	events := make(chan StreamEvent, 32)
 	go func() {
 		defer close(doneCh)
-		_, _ = h.orchestrator.RunChatTurnWithDevice(r.Context(), sessionID, body.Content, body.Tier, body.AttachmentIDs, body.DesktopMode, body.ActiveDeviceID, func(ev StreamEvent) {
+		_, _ = h.orchestrator.RunChatTurnWithMentions(r.Context(), sessionID, body.Content, body.Tier, body.AttachmentIDs, body.DesktopMode, body.ActiveDeviceID, body.Mentions, func(ev StreamEvent) {
 			events <- ev
 		})
 		close(events)
