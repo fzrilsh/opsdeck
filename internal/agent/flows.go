@@ -741,7 +741,7 @@ func extractTemplateParams(steps []DesktopFlowStep) []string {
 // DesktopFlow and upserts it into SQLite. It uses deterministic parameterization first
 // and optionally refines names/parameter placeholders with T1_UTILITY when available.
 func (m *FlowManager) DistillAndSave(ctx context.Context, userPrompt string, trace []desktopTraceStep) (flow DesktopFlow, updated bool, err error) {
-	if len(trace) < 2 {
+	if shouldRejectTraceForFlow(trace) {
 		return DesktopFlow{}, false, nil
 	}
 
@@ -870,6 +870,114 @@ func labelMatchesPromptEntity(label string, tokens []string) bool {
 	return false
 }
 
+func isLockScreenApp(appName, bundleID string) bool {
+	combined := strings.ToLower(stripInvisibleFormatRunes(appName) + " " + strings.TrimSpace(bundleID))
+	if strings.TrimSpace(combined) == "" {
+		return false
+	}
+	for _, kw := range []string{"loginwindow", "com.apple.loginwindow", "screensaverengine", "lockapp", "logonui"} {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSendLikeStep(st DesktopFlowStep) bool {
+	act := strings.ToLower(strings.TrimSpace(st.Action))
+	if act == "key" {
+		for _, k := range st.Chord {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "return" || lk == "enter" || lk == "kp_enter" {
+				return true
+			}
+		}
+	}
+	if (act == "click" || act == "double_click") && st.Locator != nil {
+		if hit, verb := matchesRiskyVerb(st.Locator.Label, st.Locator.Placeholder, st.Locator.Identifier, st.Locator.TextContains); hit {
+			switch strings.ToLower(verb) {
+			case "send", "kirim", "submit", "reply":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isClearQueryClick(st DesktopFlowStep) bool {
+	act := strings.ToLower(strings.TrimSpace(st.Action))
+	if (act != "click" && act != "double_click") || st.Locator == nil {
+		return false
+	}
+	combined := strings.ToLower(stripInvisibleFormatRunes(st.Locator.Label + " " + st.Locator.Identifier + " " + st.Locator.TextContains))
+	for _, kw := range []string{"hapus kueri", "hapus pencarian", "clear search", "clear query", "clear text", "clear input"} {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldRejectTraceForFlow(trace []desktopTraceStep) bool {
+	if len(trace) < 2 {
+		return true
+	}
+	for i, item := range trace {
+		if isLockScreenApp(item.AppName, item.AppBundleID) || isLockScreenApp(item.Step.App, "") {
+			return true
+		}
+		if i > 0 && isClearQueryClick(item.Step) && strings.EqualFold(strings.TrimSpace(trace[i-1].Step.Action), "type") {
+			return true
+		}
+	}
+	return false
+}
+
+func formatFlowStepsCompact(steps []DesktopFlowStep) string {
+	if len(steps) == 0 {
+		return ""
+	}
+	limit := len(steps)
+	truncated := false
+	if limit > 6 {
+		limit = 6
+		truncated = true
+	}
+	parts := make([]string, 0, limit+1)
+	for i := 0; i < limit; i++ {
+		st := steps[i]
+		act := strings.TrimSpace(st.Action)
+		var arg string
+		switch strings.ToLower(act) {
+		case "open_app", "focus_window":
+			arg = stripInvisibleFormatRunes(st.App)
+		case "type":
+			arg = truncateText(stripInvisibleFormatRunes(st.TextTemplate), 32)
+		case "key":
+			arg = strings.Join(st.Chord, "+")
+		case "click", "double_click", "right_click":
+			if st.Locator != nil {
+				if st.Locator.TextContains != "" {
+					arg = truncateText(stripInvisibleFormatRunes(st.Locator.TextContains), 32)
+				} else if st.Locator.Label != "" {
+					arg = truncateText(stripInvisibleFormatRunes(st.Locator.Label), 32)
+				} else if st.Locator.Identifier != "" {
+					arg = truncateText(stripInvisibleFormatRunes(st.Locator.Identifier), 32)
+				}
+			}
+		}
+		if arg != "" {
+			parts = append(parts, fmt.Sprintf("%s(%s)", act, arg))
+		} else {
+			parts = append(parts, act)
+		}
+	}
+	if truncated {
+		parts = append(parts, "...")
+	}
+	return strings.Join(parts, " -> ")
+}
+
 func buildDeterministicFlow(userPrompt string, trace []desktopTraceStep) DesktopFlow {
 	var appName, appBundleID string
 	for _, t := range trace {
@@ -899,8 +1007,15 @@ func buildDeterministicFlow(userPrompt string, trace []desktopTraceStep) Desktop
 	}
 
 	isMessaging := isMessagingApp(appName, appBundleID)
-	typeIndex := 0
+	totalTypes := 0
 	for _, item := range trace {
+		if item.Step.Action == "type" && item.Step.TextTemplate != "" {
+			totalTypes++
+		}
+	}
+	typeIndex := 0
+	hasPriorClick := false
+	for i, item := range trace {
 		st := item.Step
 		st.App = stripInvisibleFormatRunes(st.App)
 		if st.Locator != nil {
@@ -914,13 +1029,19 @@ func buildDeterministicFlow(userPrompt string, trace []desktopTraceStep) Desktop
 			st.Chord = append([]string(nil), st.Chord...)
 		}
 
+		var nextStep *DesktopFlowStep
+		if i+1 < len(trace) {
+			next := trace[i+1].Step
+			nextStep = &next
+		}
+
 		if st.Action == "type" && st.TextTemplate != "" {
 			typeIndex++
 			raw := st.TextTemplate
 			if ph, ok := paramValues[raw]; ok {
 				st.TextTemplate = ph
 			} else {
-				paramName := inferParamName(typeIndex, isMessaging, st.Locator)
+				paramName := inferParamName(typeIndex, isMessaging, st.Locator, nextStep, totalTypes, hasPriorClick)
 				for seenParams[paramName] {
 					paramName = fmt.Sprintf("%s_%d", paramName, typeIndex)
 				}
@@ -930,11 +1051,14 @@ func buildDeterministicFlow(userPrompt string, trace []desktopTraceStep) Desktop
 				st.TextTemplate = ph
 			}
 		} else if (st.Action == "click" || st.Action == "double_click") && st.Locator != nil && st.Locator.Label != "" {
+			hasPriorClick = true
 			if ph, ok := paramValues[st.Locator.Label]; ok {
 				st.Locator.Label = ""
 				st.Locator.TextContains = ph
 				st.Locator.ZoneHint = nil
 			}
+		} else if st.Action == "click" || st.Action == "double_click" {
+			hasPriorClick = true
 		}
 		steps = append(steps, st)
 	}
@@ -992,6 +1116,9 @@ func buildDeterministicFlow(userPrompt string, trace []desktopTraceStep) Desktop
 	if isMessaging && seenParams["contact"] && seenParams["message"] {
 		name = fmt.Sprintf("Kirim Pesan %s", appName)
 		desc = fmt.Sprintf("Mengirim pesan teks ke kontak pilihan di %s.", appName)
+	} else if isMessaging && seenParams["message"] && !seenParams["contact"] {
+		name = fmt.Sprintf("Kirim Pesan %s (Chat Aktif)", appName)
+		desc = fmt.Sprintf("Mengetik dan mengirim pesan teks di chat %s yang sedang terbuka.", appName)
 	} else {
 		name = strings.TrimSpace(truncateTitle(userPrompt))
 		if appName != "" && !strings.Contains(strings.ToLower(name), strings.ToLower(appName)) {
@@ -1014,32 +1141,49 @@ func buildDeterministicFlow(userPrompt string, trace []desktopTraceStep) Desktop
 	}
 }
 
-func inferParamName(typeIdx int, isMessaging bool, loc *SemanticLocator) string {
+func inferParamName(typeIdx int, isMessaging bool, loc *SemanticLocator, nextStep *DesktopFlowStep, totalTypes int, hasPriorClick bool) string {
 	var hint string
 	if loc != nil {
 		hint = strings.ToLower(loc.Label + " " + loc.Placeholder + " " + loc.Identifier)
 	}
 	switch {
-	case strings.Contains(hint, "search") || strings.Contains(hint, "cari") || strings.Contains(hint, "find"):
+	case strings.Contains(hint, "search") || strings.Contains(hint, "cari") || strings.Contains(hint, "find") || strings.Contains(hint, "filter") || strings.Contains(hint, "recipient") || strings.Contains(hint, "kontak"):
 		if isMessaging {
 			return "contact"
 		}
 		return "query"
 	case strings.Contains(hint, "subject") || strings.Contains(hint, "judul"):
 		return "subject"
-	case strings.Contains(hint, "message") || strings.Contains(hint, "pesan") || strings.Contains(hint, "reply") || strings.Contains(hint, "chat"):
+	case strings.Contains(hint, "message") || strings.Contains(hint, "pesan") || strings.Contains(hint, "reply") || strings.Contains(hint, "chat") || strings.Contains(hint, "compose") || strings.Contains(hint, "ketik") || strings.Contains(hint, "body") || strings.Contains(hint, "comment") || strings.Contains(hint, "komentar"):
 		return "message"
 	case strings.Contains(hint, "url") || strings.Contains(hint, "address"):
 		return "url"
-	case isMessaging && typeIdx == 1:
-		return "contact"
-	case isMessaging && typeIdx >= 2:
-		return "message"
-	case typeIdx == 1:
-		return "input"
-	default:
-		return fmt.Sprintf("input_%d", typeIdx)
 	}
+	if isMessaging {
+		if nextStep != nil && (nextStep.Risky || isSendLikeStep(*nextStep)) {
+			return "message"
+		}
+		if totalTypes == 1 && hasPriorClick {
+			return "message"
+		}
+		if typeIdx == 1 && totalTypes >= 2 {
+			return "contact"
+		}
+		if typeIdx >= 2 {
+			return "message"
+		}
+		if nextStep != nil {
+			nextAct := strings.ToLower(strings.TrimSpace(nextStep.Action))
+			if nextAct == "click" || nextAct == "double_click" {
+				return "contact"
+			}
+		}
+		return "message"
+	}
+	if typeIdx == 1 {
+		return "input"
+	}
+	return fmt.Sprintf("input_%d", typeIdx)
 }
 
 func (m *FlowManager) tryLLMParameterize(ctx context.Context, userPrompt string, base DesktopFlow) (DesktopFlow, bool) {
@@ -1057,6 +1201,7 @@ func (m *FlowManager) tryLLMParameterize(ctx context.Context, userPrompt string,
 			"1. `name` (3-6 words) and `description` (1 concise sentence) MUST be generic and NEVER hardcode specific person names, contact names, chat names, filenames, URLs, or message contents (e.g. use \"Kirim Pesan WhatsApp\", NEVER \"Kirim Pesan WhatsApp ke Juan\").\n"+
 			"2. Parameterize ALL user-specific values (contacts, recipients, search queries, messages, filenames, channels) using `{{param_name}}` placeholders.\n"+
 			"3. For click steps targeting a dynamic entity (like a contact row or file name), provide `locatorTemplates[i]` with `{\"label\":\"\",\"textContains\":\"{{contact}}\"}` (or null for static UI chrome buttons like Search/Send/Compose).\n"+
+			"4. NEVER label message text typed right before pressing Return/Send as {{contact}}; use {{message}} for message content and {{contact}} ONLY for search boxes or clicked contact/group rows.\n"+
 			"Return ONLY compact JSON with keys: `name`, `description`, `params` (string array), `textTemplates` (string array, length = steps), `locatorTemplates` (array of null or `{\"label\":string,\"textContains\":string}`, length = steps).\n"+
 			"User request: %s\nApp: %s\nSteps: %s",
 		truncateText(userPrompt, 240), base.AppName, string(stepsRaw),
@@ -1378,6 +1523,7 @@ type desktopTurnState struct {
 	userRejected            bool
 	guardStopped            bool
 	userTakeover            bool
+	screenLocked            bool
 	lastDesktopActSig       string
 	consecutiveIdenticalAct int
 	consecutiveNoProgress   int

@@ -446,6 +446,25 @@ func TestMultiDeviceToolResolutionAndActiveDevice(t *testing.T) {
 	if err3 == nil || status3 != "error" || !strings.Contains(err3.Error(), "currently offline") {
 		t.Fatalf("expected clear offline error for macbook, got status=%q err=%v", status3, err3)
 	}
+
+	// 4. Sole online capable device is auto-selected when other capable devices are offline.
+	if _, err := devStore.CreateDevice(ctx, devices.CreateDeviceInput{
+		ID:           "win-off",
+		Name:         "Offline Windows",
+		Kind:         devices.KindWorkstation,
+		OS:           "windows",
+		Transport:    devices.TransportWS,
+		Capabilities: []string{"desktopControl"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := devStore.TouchLastSeen(ctx, "pc-rumah", "windows", "amd64", []string{"telemetry", "shell", "terminal", "desktopControl"}); err != nil {
+		t.Fatal(err)
+	}
+	dev, prompt, rerr := resolveTargetDevice(ctx, deps, "", "desktopControl")
+	if rerr != nil || prompt != "" || dev == nil || dev.ID != "pc-rumah" {
+		t.Fatalf("expected sole online desktopControl device pc-rumah auto-selected, got dev=%+v prompt=%q err=%v", dev, prompt, rerr)
+	}
 }
 
 func TestMediaStoreExtractAndServe(t *testing.T) {

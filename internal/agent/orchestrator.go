@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -737,7 +738,7 @@ func (o *Orchestrator) runTurn(
 					onSentence(totalSentenceSeq, rem, true)
 				}
 			}
-			if !dState.userRejected && !dState.guardStopped && !dState.userTakeover && turnCtx.Err() == nil {
+			if !dState.userRejected && !dState.guardStopped && !dState.userTakeover && !dState.screenLocked && turnCtx.Err() == nil {
 				o.finalizeDesktopFlows(turnCtx, sessionID, trimmed, dState, targetOS, emitBoth)
 			} else {
 				o.recordPendingHealFailure(dState)
@@ -943,28 +944,38 @@ func (o *Orchestrator) executeToolWithDesktopGuards(
 			dState.userRejected = true
 		} else if toolStatus == "done" {
 			var res struct {
-				AppName  string `json:"appName"`
-				BundleID string `json:"bundleId"`
+				AppName      string `json:"appName"`
+				BundleID     string `json:"bundleId"`
+				FrontmostApp string `json:"frontmostApp"`
+				Ready        *bool  `json:"ready"`
 			}
 			_ = json.Unmarshal([]byte(toolOut), &res)
-			appName := res.AppName
-			if appName == "" {
-				appName = label
+			if isLockScreenApp(res.FrontmostApp, "") {
+				dState.screenLocked = true
+				dState.lastFrontmostApp = res.FrontmostApp
+			} else {
+				appName := res.AppName
+				if appName == "" {
+					appName = label
+				}
+				if appName != "" {
+					dState.lastFrontmostApp = appName
+				}
+				if res.BundleID != "" {
+					dState.lastFrontmostBundleID = res.BundleID
+				}
+				if res.Ready == nil || *res.Ready {
+					dState.screenLocked = false
+					dState.trace = append(dState.trace, desktopTraceStep{
+						Step: DesktopFlowStep{
+							Action: "open_app",
+							App:    appName,
+						},
+						AppName:     appName,
+						AppBundleID: res.BundleID,
+					})
+				}
 			}
-			if appName != "" {
-				dState.lastFrontmostApp = appName
-			}
-			if res.BundleID != "" {
-				dState.lastFrontmostBundleID = res.BundleID
-			}
-			dState.trace = append(dState.trace, desktopTraceStep{
-				Step: DesktopFlowStep{
-					Action: "open_app",
-					App:    appName,
-				},
-				AppName:     appName,
-				AppBundleID: res.BundleID,
-			})
 		}
 		return toolOut, toolStatus, finalArgs, att, toolImages
 
@@ -991,6 +1002,11 @@ func (o *Orchestrator) executeToolWithDesktopGuards(
 		}
 		if toolStatus == "done" {
 			dState.absorbUISnapshot(toolOut)
+			if isLockScreenApp(dState.lastFrontmostApp, dState.lastFrontmostBundleID) {
+				dState.screenLocked = true
+			} else if dState.lastFrontmostApp != "" {
+				dState.screenLocked = false
+			}
 		}
 		return toolOut, toolStatus, finalArgs, att, toolImages
 
@@ -1184,7 +1200,20 @@ func (o *Orchestrator) executeToolWithDesktopGuards(
 			}
 		}
 
-		if toolStatus == "done" && actLower != "wait" {
+		if isLockScreenApp(dState.lastFrontmostApp, dState.lastFrontmostBundleID) {
+			dState.screenLocked = true
+			var rawObj map[string]any
+			if json.Unmarshal([]byte(toolOut), &rawObj) == nil && rawObj != nil {
+				rawObj["screenLocked"] = true
+				rawObj["warning"] = "Target workstation screen is locked (loginwindow). Do not claim the action succeeded; inform the user to unlock the screen."
+				if enriched, merr := json.MarshalIndent(rawObj, "", "  "); merr == nil {
+					toolOut = string(enriched)
+				}
+			}
+		} else if toolStatus == "done" && actLower != "wait" {
+			if dState.lastFrontmostApp != "" {
+				dState.screenLocked = false
+			}
 			loc := actRes.Locator
 			if loc == nil && elemPtr != nil {
 				loc = elemPtr.ToSemanticLocator(dState.lastFrontmostBundleID)
@@ -1257,6 +1286,17 @@ func (o *Orchestrator) executeToolWithDesktopGuards(
 						finalArgs = b
 					}
 					flowArgs.Steps = f.Steps
+				}
+				if len(loadedFlow.Params) > 0 {
+					var missing []string
+					for _, reqParam := range loadedFlow.Params {
+						if strings.TrimSpace(flowArgs.Params[reqParam]) == "" {
+							missing = append(missing, reqParam)
+						}
+					}
+					if len(missing) > 0 {
+						return fmt.Sprintf("Saved flow %q (%s) requires params %v, but missing %v. Provide all required params or use desktop_observe_ui + desktop_act directly.", loadedFlow.Name, loadedFlow.ID, loadedFlow.Params, missing), "error", finalArgs, nil, nil
+					}
 				}
 			} else if len(flowArgs.Steps) == 0 {
 				return fmt.Sprintf("Saved desktop flow %q was not found.", flowArgs.FlowID), "error", finalArgs, nil, nil
@@ -1340,9 +1380,23 @@ func (o *Orchestrator) executeToolWithDesktopGuards(
 					"targetLabel":        flowRes.TargetLabel,
 					"params":             flowArgs.Params,
 				})
+				confirmSummary := flowRes.PendingStepSummary
+				if len(flowArgs.Params) > 0 {
+					keys := make([]string, 0, len(flowArgs.Params))
+					for k := range flowArgs.Params {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					pairs := make([]string, 0, len(keys))
+					for _, k := range keys {
+						v := truncateText(flowArgs.Params[k], 80)
+						pairs = append(pairs, fmt.Sprintf("%s=%q", k, v))
+					}
+					confirmSummary += " (params: " + strings.Join(pairs, ", ") + ")"
+				}
 				var activeApprovalID string
 				approved, confStatus, overrideArgs, _ := o.registry.RequestConfirmation(
-					ctx, sessionID, tc.Name, deviceID, confirmPayload, flowRes.PendingStepSummary, func(req ConfirmationRequest) {
+					ctx, sessionID, tc.Name, deviceID, confirmPayload, confirmSummary, func(req ConfirmationRequest) {
 						activeApprovalID = req.ApprovalID
 						onConfirmNeeded(req)
 					},
@@ -1642,13 +1696,13 @@ func (o *Orchestrator) buildSystemPromptWithMentions(memories []MemoryRecord, fl
 	b.WriteString("Match the user's language (concise Bahasa Indonesia or English) cleanly and directly.\n")
 	b.WriteString("Core rules:\n")
 	b.WriteString("1. Never guess or fabricate system metrics, container states, logs, PR status, or tool outputs. Always call the matching tool to inspect live state.\n")
-	b.WriteString("2. Never claim a command succeeded unless the tool output returned success. If a target device is offline, state that clearly.\n")
+	b.WriteString("2. Never claim an action (opening an app, clicking, typing, sending a message, running a command, or checking live UI) succeeded unless you ACTUALLY called a tool in THIS turn and its output returned success. If a tool reports frontmostApp=\"loginwindow\" or screenLocked=true or ready=false, tell the user the screen is locked or still loading and NEVER claim the app/chat is ready. If a target device is offline, state that clearly.\n")
 	b.WriteString("3. Multi-device routing: Unified tools (`run_shell`, `open_app_or_url`, `take_screenshot`, `list_containers`, `manage_container`, `get_container_logs`, `get_storage_breakdown`, `list_ports`, `desktop_list_windows`, `desktop_observe_ui`, `desktop_act`, `desktop_observe_screen`, `desktop_run_flow`) accept an optional `device_id` (ID or friendly name). Call `list_devices` when unsure which devices exist or are online. When multiple capable devices exist and the user didn't specify one (nor is an active UI device set), ask which device to target.\n")
 	b.WriteString("4. For Antigravity tasks on MacBook: `antigravity_list_conversations` returns both `source: \"cli\"` (`resumableByCli: true`, real `agy` CLI sessions) and `source: \"app\"` (Antigravity Desktop App chats). To inspect or read what happened inside a chat without running a new prompt, call `antigravity_read_conversation`. When the user asks to prompt a chat (including `source: \"app\"`), confirm and call `antigravity_send_prompt`, which resumes CLI chats directly or starts a new resumable CLI session preloaded with the Desktop App transcript context, workspace, active `SKILL.md` paths, and detected model (such as Orchestrator or Hydrogen High). Pass optional `model` (`orchestrator`, `hydrogen high`, or an exact ID) and `effort` if the user asks to use or switch to a specific model. When asked to delete `agy` CLI sessions, ALWAYS use `antigravity_delete_conversation` (never use `run_shell` with `agy rm` or manual SQLite queries); it safely deletes only CLI sessions and skips Desktop App chats. For Antigravity CLI login, account switching, or when auth is required: call `antigravity_login_start` (confirming first), share the returned Google OAuth URL cleanly, and once the user pastes the code back, call `antigravity_login_submit_code`.\n")
 	b.WriteString("5. Save lasting user preferences or server runbooks using `save_knowledge` when helpful.\n")
 	b.WriteString("6. When asked to open a desktop app, file (for example `.pkt`), or URL on a workstation: call `open_app_or_url` (or `mac_open_app_or_url`; pass plain app names like \"WhatsApp\" rather than substituting web URLs unless asked). If the user also wants a screenshot, check `ready` and `appName`/`bundleId` from the result: if `ready` is `false` (app still loading), pass `wait_for_app` to `take_screenshot` rather than capturing immediately. Always check `frontmostApp` before claiming a specific app is visible in the screenshot.\n")
 	b.WriteString("7. Desktop GUI Automation (View-Tree-First + Flow-First workflow, supported on macOS AX and Windows UI Automation):\n")
-	b.WriteString("   a) If a matching saved flow exists in \"Available Desktop Flows\" below, call `desktop_run_flow` first with `flow_id` and extracted `params` for 1-shot fast replay! If `desktop_run_flow` returns `status: \"needs_heal\"`, inspect `currentUI` (or call `desktop_observe_ui`) and continue from `failedStepIndex` with `desktop_act` to self-heal.\n")
+	b.WriteString("   a) If a matching saved flow exists in \"Available Desktop Flows\" below AND its `params` and `steps` match the user's request, call `desktop_run_flow` with `flow_id` and ALL required `params` for 1-shot fast replay! NEVER pass a contact/group name into a message-only flow or call a flow whose `params` do not match the task (for example, when sending a message, do not call a flow that lacks a `message` param; use `desktop_observe_ui` + `desktop_act` directly instead). If `desktop_run_flow` returns `status: \"needs_heal\"`, inspect `currentUI` (or call `desktop_observe_ui`) and continue from `failedStepIndex` with `desktop_act` to self-heal.\n")
 	b.WriteString("   b) Otherwise ALWAYS use `desktop_observe_ui` (AX View Tree on macOS / UI Automation View Tree on Windows, zero vision tokens) to read live interactive elements with short `ref` IDs (`e1`, `e2`, ...) and act using `desktop_act` with `ref` IDs. On Windows use `Control` shortcuts (e.g. `[\"Control\",\"c\"]`, `[\"Control\",\"l\"]`, `[\"Alt\",\"F4\"]`); on macOS use `Command` shortcuts. NEVER guess raw `(x, y)` coordinates when the view tree has interactive elements (`afterCount >= 5`).\n")
 	b.WriteString("   c) CRITICAL: NEVER call `take_screenshot` / `mac_take_screenshot` to inspect UI, check loading, or find buttons! Images from `take_screenshot` are attached ONLY for the user and are NOT visible to you. Only call `take_screenshot` when the user explicitly asks for a screenshot (\"ss\" / \"screenshot\").\n")
 	b.WriteString("   d) Cold-start / splash screens: If `desktop_observe_ui` returns `interactiveCount <= 4` right after opening a heavy app, call `desktop_act(action=\"wait\", ms=3000)` and then IMMEDIATELY call `desktop_observe_ui` again. Whenever `desktop_act` reports `deltaUI.afterCount >= 5`, call `desktop_observe_ui` to read the new `ref` IDs and labels!\n")
@@ -1734,8 +1788,8 @@ func (o *Orchestrator) buildSystemPromptWithMentions(memories []MemoryRecord, fl
 	if len(flows) > 0 {
 		b.WriteString("\nAvailable Desktop Flows (prefer `desktop_run_flow` with `flow_id` and `params`):\n")
 		for _, f := range flows {
-			b.WriteString(fmt.Sprintf("- flow_id=%q name=%q app=%q os=%q params=%v steps=%d ok=%d fail=%d: %s\n",
-				f.ID, f.Name, f.AppName, f.OS, f.Params, f.StepCount, f.SuccessCount, f.FailCount, f.Description))
+			b.WriteString(fmt.Sprintf("- flow_id=%q name=%q app=%q os=%q params=%v steps=[%s] ok=%d fail=%d: %s\n",
+				f.ID, f.Name, f.AppName, f.OS, f.Params, formatFlowStepsCompact(f.Steps), f.SuccessCount, f.FailCount, f.Description))
 		}
 	}
 

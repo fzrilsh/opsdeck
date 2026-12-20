@@ -352,7 +352,7 @@ func matchDeviceByQuery(devs []resolvedDevice, query, hubID string) *resolvedDev
 }
 
 // resolveTargetDevice resolves a target device following:
-// explicit device_id -> activeDeviceId (if capable) -> sole registered device with capability -> prompt with availableDevices.
+// explicit device_id -> activeDeviceId (if capable) -> sole capable device -> sole online capable device -> prompt with availableDevices.
 func resolveTargetDevice(ctx context.Context, deps BuiltinDeps, requestedID, capability string) (*resolvedDevice, string, error) {
 	devs := collectKnownDevices(ctx, deps)
 	hubID := hubDeviceIDFromDeps(deps)
@@ -403,9 +403,28 @@ func resolveTargetDevice(ctx context.Context, deps BuiltinDeps, requestedID, cap
 		return &d, "", nil
 	}
 
-	// 4. Multiple capable devices exist: ask user which device
-	avail := make([]map[string]any, 0, len(capable))
+	// 4. Prefer the sole online capable device when others are offline.
+	var onlineCapable []resolvedDevice
 	for _, d := range capable {
+		if d.Online {
+			onlineCapable = append(onlineCapable, d)
+		}
+	}
+	if len(onlineCapable) == 1 {
+		d := onlineCapable[0]
+		return &d, "", nil
+	}
+	if len(onlineCapable) == 0 {
+		names := make([]string, 0, len(capable))
+		for _, d := range capable {
+			names = append(names, fmt.Sprintf("%s (%s)", d.Name, d.ID))
+		}
+		return nil, "", fmt.Errorf("All devices supporting %s are currently offline (%s).", capability, strings.Join(names, ", "))
+	}
+
+	// 5. Multiple online capable devices exist: ask user which device
+	avail := make([]map[string]any, 0, len(onlineCapable))
+	for _, d := range onlineCapable {
 		avail = append(avail, map[string]any{
 			"id":     d.ID,
 			"name":   d.Name,

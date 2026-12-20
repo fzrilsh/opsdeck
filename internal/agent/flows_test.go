@@ -1272,5 +1272,143 @@ func TestFlowDistillationGeneralizesDirectClickedContact(t *testing.T) {
 	}
 }
 
+func TestFlowDistillationActiveChatMessageNotContact(t *testing.T) {
+	trace := []desktopTraceStep{
+		{
+			Step: DesktopFlowStep{
+				Action:       "type",
+				App:          "WhatsApp",
+				TextTemplate: "halo semua, ini test dari opsdeck",
+			},
+			AppName:     "WhatsApp",
+			AppBundleID: "net.whatsapp.WhatsApp",
+			RawText:     "halo semua, ini test dari opsdeck",
+		},
+		{
+			Step: DesktopFlowStep{
+				Action: "key",
+				Chord:  []string{"Return"},
+				Risky:  true,
+			},
+			AppName:     "WhatsApp",
+			AppBundleID: "net.whatsapp.WhatsApp",
+		},
+	}
+
+	flow := buildDeterministicFlow("kirim pesan ini", trace)
+	if len(flow.Params) != 1 || flow.Params[0] != "message" {
+		t.Fatalf("expected params [message], got %v", flow.Params)
+	}
+	if flow.Steps[0].TextTemplate != "{{message}}" {
+		t.Fatalf("expected first step textTemplate={{message}}, got %q", flow.Steps[0].TextTemplate)
+	}
+	if flow.Name != "Kirim Pesan WhatsApp (Chat Aktif)" {
+		t.Fatalf("unexpected active-chat flow name: %q", flow.Name)
+	}
+	compact := formatFlowStepsCompact(flow.Steps)
+	if !strings.Contains(compact, "type({{message}})") || !strings.Contains(compact, "key(Return)") {
+		t.Fatalf("unexpected compact step outline: %q", compact)
+	}
+}
+
+func TestFlowDistillationRejectsLockScreenAndClearQuery(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	fm := NewFlowManager(store, nil)
+	ctx := context.Background()
+
+	lockTrace := []desktopTraceStep{
+		{
+			Step:        DesktopFlowStep{Action: "open_app", App: "WhatsApp"},
+			AppName:     "WhatsApp",
+			AppBundleID: "net.whatsapp.WhatsApp",
+		},
+		{
+			Step:        DesktopFlowStep{Action: "click", Locator: &SemanticLocator{Role: "AXButton", Label: "Some Group"}},
+			AppName:     "loginwindow",
+			AppBundleID: "com.apple.loginwindow",
+		},
+	}
+	if saved, _, err := fm.DistillAndSave(ctx, "cari grup", lockTrace); err != nil || saved.ID != "" {
+		t.Fatalf("expected lockscreen trace to be rejected, got saved=%+v err=%v", saved, err)
+	}
+
+	clearTrace := []desktopTraceStep{
+		{
+			Step:        DesktopFlowStep{Action: "type", TextTemplate: "WEC Dota"},
+			AppName:     "Brave Browser",
+			AppBundleID: "com.brave.Browser",
+		},
+		{
+			Step:        DesktopFlowStep{Action: "click", Locator: &SemanticLocator{Role: "AXButton", Label: "Hapus kueri penelusuran"}},
+			AppName:     "Brave Browser",
+			AppBundleID: "com.brave.Browser",
+		},
+		{
+			Step:        DesktopFlowStep{Action: "key", Chord: []string{"Return"}},
+			AppName:     "Brave Browser",
+			AppBundleID: "com.brave.Browser",
+		},
+	}
+	if saved, _, err := fm.DistillAndSave(ctx, "cari youtube", clearTrace); err != nil || saved.ID != "" {
+		t.Fatalf("expected clear-search trace to be rejected, got saved=%+v err=%v", saved, err)
+	}
+}
+
+func TestDesktopRunFlowMissingParamsRejected(t *testing.T) {
+	dataDir := t.TempDir()
+	hub := agenthub.NewHub("secret")
+	handler, err := NewSystem(BuiltinDeps{
+		Config: config.ServerConfig{DataDir: dataDir},
+		Hub:    hub,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewSystem failed: %v", err)
+	}
+	defer func() { _ = handler.Close() }()
+
+	var called atomic.Int32
+	cleanupMac := connectFakeMacAgent(t, hub, "secret", true, true, []agenthub.RemoteToolSpec{
+		{Name: "desktop_run_flow", Description: "Run flow"},
+	}, func(name string, _ json.RawMessage) (string, error) {
+		called.Add(1)
+		return `{"ok":true,"status":"completed"}`, nil
+	})
+	defer cleanupMac()
+
+	if _, err := handler.store.UpsertDesktopFlow(DesktopFlow{
+		ID:          "flow_msg_only",
+		Name:        "Kirim Pesan WhatsApp (Chat Aktif)",
+		AppName:     "WhatsApp",
+		AppBundleID: "net.whatsapp.WhatsApp",
+		Params:      []string{"message"},
+		Steps: []DesktopFlowStep{
+			{Action: "type", App: "WhatsApp", TextTemplate: "{{message}}"},
+			{Action: "key", Chord: []string{"Return"}, Risky: true},
+		},
+	}, nil); err != nil {
+		t.Fatalf("UpsertDesktopFlow failed: %v", err)
+	}
+
+	dState := newDesktopTurnState(DesktopModeAutoSafe)
+	tc := ToolCallRecord{
+		ID:   "call_1",
+		Name: "desktop_run_flow",
+		Args: json.RawMessage(`{"flow_id":"flow_msg_only","params":{"contact":"jajaran orang berusaha"}}`),
+	}
+	out, status, _, _, _ := handler.orchestrator.executeToolWithDesktopGuards(
+		context.Background(), "s1", tc, dState, func(StreamEvent) {}, func(StreamEvent) {},
+	)
+	if status != "error" || !strings.Contains(out, "missing [message]") {
+		t.Fatalf("expected missing param error mentioning [message], got status=%q out=%s", status, out)
+	}
+	if called.Load() != 0 {
+		t.Fatalf("expected remote desktop_run_flow not to be invoked, got %d calls", called.Load())
+	}
+}
+
 
 
