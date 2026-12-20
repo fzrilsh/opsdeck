@@ -1410,5 +1410,48 @@ func TestDesktopRunFlowMissingParamsRejected(t *testing.T) {
 	}
 }
 
+func TestDesktopActAuthoritativeScreenLocked(t *testing.T) {
+	dataDir := t.TempDir()
+	hub := agenthub.NewHub("secret")
+	handler, err := NewSystem(BuiltinDeps{
+		Config: config.ServerConfig{DataDir: dataDir},
+		Hub:    hub,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewSystem failed: %v", err)
+	}
+	defer func() { _ = handler.Close() }()
+
+	var nextResp atomic.Value
+	cleanupMac := connectFakeMacAgent(t, hub, "secret", true, true, []agenthub.RemoteToolSpec{
+		{Name: "desktop_act", Description: "Act"},
+	}, func(name string, _ json.RawMessage) (string, error) {
+		return nextResp.Load().(string), nil
+	})
+	defer cleanupMac()
+
+	// 1. Explicit screenLocked=false overrides stale frontmostApp="loginwindow"
+	nextResp.Store(`{"ok":true,"action":"click","screenChanged":true,"deltaUI":{"frontmostApp":"loginwindow","frontmostBundleId":"com.apple.loginwindow","screenLocked":false,"afterCount":12}}`)
+	dState1 := newDesktopTurnState(DesktopModeAutoSafe)
+	out1, st1, _, _, _ := handler.orchestrator.executeToolWithDesktopGuards(
+		context.Background(), "s1", ToolCallRecord{ID: "c1", Name: "desktop_act", Args: json.RawMessage(`{"action":"click","x":0.5,"y":0.5}`)},
+		dState1, func(StreamEvent) {}, func(StreamEvent) {},
+	)
+	if st1 != "done" || dState1.screenLocked || strings.Contains(out1, "Target workstation screen is locked") {
+		t.Fatalf("expected screenLocked=false to prevent false lock warning, got status=%q locked=%v out=%s", st1, dState1.screenLocked, out1)
+	}
+
+	// 2. Explicit screenLocked=true marks state locked and injects warning
+	nextResp.Store(`{"ok":true,"action":"click","screenChanged":false,"deltaUI":{"frontmostApp":"loginwindow","frontmostBundleId":"com.apple.loginwindow","screenLocked":true,"afterCount":0}}`)
+	dState2 := newDesktopTurnState(DesktopModeAutoSafe)
+	out2, st2, _, _, _ := handler.orchestrator.executeToolWithDesktopGuards(
+		context.Background(), "s2", ToolCallRecord{ID: "c2", Name: "desktop_act", Args: json.RawMessage(`{"action":"click","x":0.5,"y":0.5}`)},
+		dState2, func(StreamEvent) {}, func(StreamEvent) {},
+	)
+	if st2 != "done" || !dState2.screenLocked || !strings.Contains(out2, "Target workstation screen is locked") {
+		t.Fatalf("expected screenLocked=true to mark locked and inject warning, got status=%q locked=%v out=%s", st2, dState2.screenLocked, out2)
+	}
+}
+
 
 

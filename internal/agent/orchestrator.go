@@ -948,11 +948,20 @@ func (o *Orchestrator) executeToolWithDesktopGuards(
 				BundleID     string `json:"bundleId"`
 				FrontmostApp string `json:"frontmostApp"`
 				Ready        *bool  `json:"ready"`
+				ScreenLocked *bool  `json:"screenLocked"`
 			}
 			_ = json.Unmarshal([]byte(toolOut), &res)
-			if isLockScreenApp(res.FrontmostApp, "") {
+			locked := false
+			if res.ScreenLocked != nil {
+				locked = *res.ScreenLocked
+			} else {
+				locked = isLockScreenApp(res.FrontmostApp, "")
+			}
+			if locked {
 				dState.screenLocked = true
-				dState.lastFrontmostApp = res.FrontmostApp
+				if res.FrontmostApp != "" {
+					dState.lastFrontmostApp = res.FrontmostApp
+				}
 			} else {
 				appName := res.AppName
 				if appName == "" {
@@ -1002,7 +1011,13 @@ func (o *Orchestrator) executeToolWithDesktopGuards(
 		}
 		if toolStatus == "done" {
 			dState.absorbUISnapshot(toolOut)
-			if isLockScreenApp(dState.lastFrontmostApp, dState.lastFrontmostBundleID) {
+			var obs struct {
+				ScreenLocked *bool `json:"screenLocked"`
+			}
+			_ = json.Unmarshal([]byte(toolOut), &obs)
+			if obs.ScreenLocked != nil {
+				dState.screenLocked = *obs.ScreenLocked
+			} else if isLockScreenApp(dState.lastFrontmostApp, dState.lastFrontmostBundleID) {
 				dState.screenLocked = true
 			} else if dState.lastFrontmostApp != "" {
 				dState.screenLocked = false
@@ -1150,9 +1165,11 @@ func (o *Orchestrator) executeToolWithDesktopGuards(
 			FrontmostApp      string           `json:"frontmostApp"`
 			FrontmostBundleID string           `json:"frontmostBundleId"`
 			BundleID          string           `json:"bundleId"`
+			ScreenLocked      *bool            `json:"screenLocked"`
 			DeltaUI           *struct {
 				FrontmostApp      string `json:"frontmostApp"`
 				FrontmostBundleID string `json:"frontmostBundleId"`
+				ScreenLocked      *bool  `json:"screenLocked"`
 			} `json:"deltaUI"`
 		}
 		_ = json.Unmarshal([]byte(toolOut), &actRes)
@@ -1168,6 +1185,17 @@ func (o *Orchestrator) executeToolWithDesktopGuards(
 			dState.lastFrontmostBundleID = actRes.BundleID
 		} else if actRes.DeltaUI != nil && actRes.DeltaUI.FrontmostBundleID != "" {
 			dState.lastFrontmostBundleID = actRes.DeltaUI.FrontmostBundleID
+		}
+
+		lockedPtr := actRes.ScreenLocked
+		if lockedPtr == nil && actRes.DeltaUI != nil {
+			lockedPtr = actRes.DeltaUI.ScreenLocked
+		}
+		locked := false
+		if lockedPtr != nil {
+			locked = *lockedPtr
+		} else {
+			locked = isLockScreenApp(dState.lastFrontmostApp, dState.lastFrontmostBundleID)
 		}
 
 		if actRes.TargetBoundsNorm != nil {
@@ -1200,7 +1228,7 @@ func (o *Orchestrator) executeToolWithDesktopGuards(
 			}
 		}
 
-		if isLockScreenApp(dState.lastFrontmostApp, dState.lastFrontmostBundleID) {
+		if locked {
 			dState.screenLocked = true
 			var rawObj map[string]any
 			if json.Unmarshal([]byte(toolOut), &rawObj) == nil && rawObj != nil {
@@ -1696,7 +1724,7 @@ func (o *Orchestrator) buildSystemPromptWithMentions(memories []MemoryRecord, fl
 	b.WriteString("Match the user's language (concise Bahasa Indonesia or English) cleanly and directly.\n")
 	b.WriteString("Core rules:\n")
 	b.WriteString("1. Never guess or fabricate system metrics, container states, logs, PR status, or tool outputs. Always call the matching tool to inspect live state.\n")
-	b.WriteString("2. Never claim an action (opening an app, clicking, typing, sending a message, running a command, or checking live UI) succeeded unless you ACTUALLY called a tool in THIS turn and its output returned success. If a tool reports frontmostApp=\"loginwindow\" or screenLocked=true or ready=false, tell the user the screen is locked or still loading and NEVER claim the app/chat is ready. If a target device is offline, state that clearly.\n")
+	b.WriteString("2. Never claim an action (opening an app, clicking, typing, sending a message, running a command, or checking live UI) succeeded unless you ACTUALLY called a tool in THIS turn and its output returned success. If a tool reports screenLocked=true, tell the user the screen is locked; if ready=false (with screenLocked=false), tell the user the app is still loading/opening and NEVER claim the app/chat is ready. If a target device is offline, state that clearly.\n")
 	b.WriteString("3. Multi-device routing: Unified tools (`run_shell`, `open_app_or_url`, `take_screenshot`, `list_containers`, `manage_container`, `get_container_logs`, `get_storage_breakdown`, `list_ports`, `desktop_list_windows`, `desktop_observe_ui`, `desktop_act`, `desktop_observe_screen`, `desktop_run_flow`) accept an optional `device_id` (ID or friendly name). Call `list_devices` when unsure which devices exist or are online. When multiple capable devices exist and the user didn't specify one (nor is an active UI device set), ask which device to target.\n")
 	b.WriteString("4. For Antigravity tasks on MacBook: `antigravity_list_conversations` returns both `source: \"cli\"` (`resumableByCli: true`, real `agy` CLI sessions) and `source: \"app\"` (Antigravity Desktop App chats). To inspect or read what happened inside a chat without running a new prompt, call `antigravity_read_conversation`. When the user asks to prompt a chat (including `source: \"app\"`), confirm and call `antigravity_send_prompt`, which resumes CLI chats directly or starts a new resumable CLI session preloaded with the Desktop App transcript context, workspace, active `SKILL.md` paths, and detected model (such as Orchestrator or Hydrogen High). Pass optional `model` (`orchestrator`, `hydrogen high`, or an exact ID) and `effort` if the user asks to use or switch to a specific model. When asked to delete `agy` CLI sessions, ALWAYS use `antigravity_delete_conversation` (never use `run_shell` with `agy rm` or manual SQLite queries); it safely deletes only CLI sessions and skips Desktop App chats. For Antigravity CLI login, account switching, or when auth is required: call `antigravity_login_start` (confirming first), share the returned Google OAuth URL cleanly, and once the user pastes the code back, call `antigravity_login_submit_code`.\n")
 	b.WriteString("5. Save lasting user preferences or server runbooks using `save_knowledge` when helpful.\n")

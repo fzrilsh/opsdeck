@@ -7,6 +7,8 @@
 #import <string.h>
 #import <unistd.h>
 #import <math.h>
+#import <signal.h>
+#import <libproc.h>
 
 static char *opsdeck_strdup_nsstring(NSString *s) {
     if (!s) return strdup("");
@@ -53,35 +55,125 @@ void opsdeck_mouse_location(double *x, double *y) {
     }
 }
 
+static BOOL opsdeck_is_screen_locked(void) {
+    CFDictionaryRef sess = CGSessionCopyCurrentDictionary();
+    if (!sess) {
+        return NO;
+    }
+    BOOL isLocked = NO;
+    CFTypeRef locked = CFDictionaryGetValue(sess, CFSTR("CGSSessionScreenIsLocked"));
+    if (locked && CFGetTypeID(locked) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)locked)) {
+        isLocked = YES;
+    }
+    CFRelease(sess);
+    return isLocked;
+}
+
+static BOOL opsdeck_pid_alive(pid_t pid) {
+    return (pid > 0 && kill(pid, 0) == 0);
+}
+
+static BOOL opsdeck_is_loginwindow_app(NSString *name, NSString *bid) {
+    NSString *bidLow = [bid ?: @"" lowercaseString];
+    NSString *nameLow = [name ?: @"" lowercaseString];
+    return [bidLow isEqualToString:@"com.apple.loginwindow"] || [nameLow isEqualToString:@"loginwindow"];
+}
+
 static void opsdeck_live_frontmost_app(pid_t *outPid, NSString * __autoreleasing *outName, NSString * __autoreleasing *outBid) {
+    if (opsdeck_is_screen_locked()) {
+        if (outPid) *outPid = 0;
+        if (outName) *outName = @"loginwindow";
+        if (outBid) *outBid = @"com.apple.loginwindow";
+        return;
+    }
+
     pid_t pid = 0;
+    NSString *name = @"";
+    NSString *bid = @"";
     NSRunningApplication *app = nil;
 
+    // 1. Authoritative Accessibility focused application (when PID is alive and not loginwindow).
     AXUIElementRef sysWide = AXUIElementCreateSystemWide();
     if (sysWide) {
         AXUIElementSetMessagingTimeout(sysWide, 0.25f);
         CFTypeRef focusedApp = NULL;
         if (AXUIElementCopyAttributeValue(sysWide, kAXFocusedApplicationAttribute, &focusedApp) == kAXErrorSuccess && focusedApp) {
             pid_t axPid = 0;
-            if (AXUIElementGetPid((AXUIElementRef)focusedApp, &axPid) == kAXErrorSuccess && axPid > 0) {
-                pid = axPid;
-                app = [NSRunningApplication runningApplicationWithProcessIdentifier:axPid];
+            if (AXUIElementGetPid((AXUIElementRef)focusedApp, &axPid) == kAXErrorSuccess && opsdeck_pid_alive(axPid)) {
+                NSRunningApplication *axApp = [NSRunningApplication runningApplicationWithProcessIdentifier:axPid];
+                if (axApp && ![axApp isTerminated]) {
+                    NSString *axName = [axApp localizedName] ?: @"";
+                    NSString *axBid = [axApp bundleIdentifier] ?: @"";
+                    if (!opsdeck_is_loginwindow_app(axName, axBid)) {
+                        pid = axPid;
+                        app = axApp;
+                        name = axName;
+                        bid = axBid;
+                    }
+                }
             }
             CFRelease(focusedApp);
         }
         CFRelease(sysWide);
     }
 
-    if (!app) {
-        app = [[NSWorkspace sharedWorkspace] frontmostApplication];
-        if (app && pid <= 0) {
-            pid = [app processIdentifier];
+    // 2. Live WindowServer Z-order fallback (works without NSRunLoop unlike NSWorkspace).
+    if (pid <= 0) {
+        CFArrayRef rawList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+        if (rawList) {
+            NSArray *arr = CFBridgingRelease(rawList);
+            NSSet *skipOwners = [NSSet setWithObjects:
+                @"Window Server", @"Dock", @"Control Center", @"Notification Center",
+                @"Spotlight", @"loginwindow", @"SystemUIServer", nil];
+            for (NSDictionary *w in arr) {
+                if ([w[(id)kCGWindowLayer] intValue] != 0) continue;
+                if (w[(id)kCGWindowAlpha] && [w[(id)kCGWindowAlpha] doubleValue] <= 0.01) continue;
+                CGRect b = CGRectZero;
+                NSDictionary *bd = w[(id)kCGWindowBounds];
+                if (!bd || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bd, &b)) continue;
+                if (b.size.width < 80.0 || b.size.height < 40.0) continue;
+                pid_t wPid = (pid_t)[w[(id)kCGWindowOwnerPID] intValue];
+                if (!opsdeck_pid_alive(wPid)) continue;
+                NSString *ownerName = w[(id)kCGWindowOwnerName] ?: @"";
+                if ([skipOwners containsObject:ownerName]) continue;
+
+                NSRunningApplication *wApp = [NSRunningApplication runningApplicationWithProcessIdentifier:wPid];
+                if (wApp && ![wApp isTerminated]) {
+                    NSString *wName = [wApp localizedName] ?: ownerName;
+                    NSString *wBid = [wApp bundleIdentifier] ?: @"";
+                    if (opsdeck_is_loginwindow_app(wName, wBid)) continue;
+                    pid = wPid;
+                    app = wApp;
+                    name = wName;
+                    bid = wBid;
+                } else {
+                    pid = wPid;
+                    name = ownerName;
+                    bid = @"";
+                }
+                break;
+            }
+        }
+    }
+
+    // 3. Last-resort NSWorkspace fallback, only if alive and not loginwindow.
+    if (pid <= 0 && !app) {
+        NSRunningApplication *wsApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (wsApp && opsdeck_pid_alive([wsApp processIdentifier]) && ![wsApp isTerminated]) {
+            NSString *wsName = [wsApp localizedName] ?: @"";
+            NSString *wsBid = [wsApp bundleIdentifier] ?: @"";
+            if (!opsdeck_is_loginwindow_app(wsName, wsBid)) {
+                pid = [wsApp processIdentifier];
+                app = wsApp;
+                name = wsName;
+                bid = wsBid;
+            }
         }
     }
 
     if (outPid) *outPid = pid;
-    if (outName) *outName = [app localizedName] ?: @"";
-    if (outBid) *outBid = [app bundleIdentifier] ?: @"";
+    if (outName) *outName = name ?: @"";
+    if (outBid) *outBid = bid ?: @"";
 }
 
 static NSArray<NSRunningApplication *> *opsdeck_live_running_apps(void) {
@@ -95,20 +187,37 @@ static NSArray<NSRunningApplication *> *opsdeck_live_running_apps(void) {
             NSNumber *pidNum = w[(id)kCGWindowOwnerPID];
             if (!pidNum) continue;
             pid_t pid = (pid_t)[pidNum intValue];
-            if (pid <= 0 || [seenPids containsObject:@(pid)]) continue;
+            if (!opsdeck_pid_alive(pid) || [seenPids containsObject:@(pid)]) continue;
             [seenPids addObject:@(pid)];
             NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-            if (app) {
+            if (app && ![app isTerminated]) {
                 [result addObject:app];
             }
         }
     }
 
-    for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
-        pid_t pid = [app processIdentifier];
-        if (pid <= 0 || [seenPids containsObject:@(pid)]) continue;
-        [seenPids addObject:@(pid)];
-        [result addObject:app];
+    // Supplement with live macOS app bundle processes from libproc instead of stale NSWorkspace cache.
+    int estimated = proc_listallpids(NULL, 0);
+    if (estimated > 0) {
+        int cap = estimated + 64;
+        pid_t *pids = (pid_t *)calloc((size_t)cap, sizeof(pid_t));
+        if (pids) {
+            int count = proc_listallpids(pids, cap * (int)sizeof(pid_t));
+            char pathBuf[PROC_PIDPATHINFO_MAXSIZE];
+            for (int i = 0; i < count; i++) {
+                pid_t pid = pids[i];
+                if (!opsdeck_pid_alive(pid) || [seenPids containsObject:@(pid)]) continue;
+                int plen = proc_pidpath(pid, pathBuf, (uint32_t)sizeof(pathBuf));
+                if (plen <= 0) continue;
+                if (strstr(pathBuf, ".app/Contents/MacOS/") == NULL) continue;
+                [seenPids addObject:@(pid)];
+                NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                if (app && ![app isTerminated]) {
+                    [result addObject:app];
+                }
+            }
+            free(pids);
+        }
     }
 
     return result;
@@ -235,6 +344,7 @@ char *opsdeck_list_windows_json(void) {
             @"frontmostApp": frontName,
             @"frontmostBundleId": frontBid,
             @"frontmostPid": @(frontPid),
+            @"screenLocked": opsdeck_is_screen_locked() ? @YES : @NO,
             @"screenWidth": @(sw),
             @"screenHeight": @(sh),
             @"accessibilityTrusted": AXIsProcessTrusted() ? @YES : @NO,
@@ -673,6 +783,7 @@ char *opsdeck_probe_app_json(const char *bundleIdCStr, const char *appNameCStr) 
         NSDictionary *res = @{
             @"frontmostName": frontName,
             @"frontmostBundleId": frontBid,
+            @"screenLocked": opsdeck_is_screen_locked() ? @YES : @NO,
             @"running": (matchedPid > 0) ? @YES : @NO,
             @"pid": @(matchedPid),
             @"matchedName": matchedName,
@@ -800,6 +911,7 @@ char *opsdeck_observe_ui_json(int targetPid, int maxElements, int maxDepth) {
             @"frontmostApp": appName,
             @"frontmostBundleId": bundleId,
             @"frontmostPid": @(targetPid),
+            @"screenLocked": opsdeck_is_screen_locked() ? @YES : @NO,
             @"windowTitle": windowTitle,
             @"windowBounds": @{
                 @"x": @(round(winRect.origin.x * 10.0) / 10.0),

@@ -73,6 +73,7 @@ type macAppWindowState struct {
 	InteractiveCount     int    `json:"interactiveCount,omitempty"`
 	HasProgressOnly      bool   `json:"hasProgressOnly,omitempty"`
 	AccessibilityTrusted bool   `json:"accessibilityTrusted,omitempty"`
+	ScreenLocked         bool   `json:"screenLocked"`
 }
 
 type appWaitOptions struct {
@@ -91,6 +92,7 @@ type appWaitResult struct {
 	LargestWidth  int    `json:"largestWidth,omitempty"`
 	LargestHeight int    `json:"largestHeight,omitempty"`
 	FrontmostApp  string `json:"frontmostApp,omitempty"`
+	ScreenLocked  bool   `json:"screenLocked"`
 	WaitedSeconds string `json:"waitedSeconds"`
 	Note          string `json:"note,omitempty"`
 }
@@ -1924,6 +1926,8 @@ func (r *localToolRunner) waitForMacAppReady(ctx context.Context, target macAppT
 
 	if !ready {
 		switch {
+		case lastState.ScreenLocked:
+			note = "Workstation screen is locked; unlock the screen to interact with apps."
 		case !lastState.Running:
 			note = fmt.Sprintf("Target app (%s) is not running yet after waiting %s; currently frontmost: %s. Pass wait_for_app=%q to mac_take_screenshot to wait longer.", appDisplay, time.Since(start).Round(100*time.Millisecond), frontDisplay, firstNonEmpty(bundleDisplay, appDisplay))
 		case !lastState.Frontmost:
@@ -1945,6 +1949,7 @@ func (r *localToolRunner) waitForMacAppReady(ctx context.Context, target macAppT
 		LargestWidth:  lastState.LargestWidth,
 		LargestHeight: lastState.LargestHeight,
 		FrontmostApp:  frontDisplay,
+		ScreenLocked:  lastState.ScreenLocked,
 		WaitedSeconds: fmt.Sprintf("%.1fs", time.Since(start).Seconds()),
 		Note:          note,
 	}
@@ -2077,6 +2082,7 @@ func (r *localToolRunner) openTarget(ctx context.Context, rawArgs json.RawMessag
 		"running":       res.Running,
 		"windowCount":   res.WindowCount,
 		"frontmostApp":  res.FrontmostApp,
+		"screenLocked":  res.ScreenLocked,
 		"waitedSeconds": res.WaitedSeconds,
 	}
 	if res.LargestWidth > 0 && res.LargestHeight > 0 {

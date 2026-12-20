@@ -91,6 +91,7 @@ type WindowsListResult struct {
 	FrontmostApp           string       `json:"frontmostApp"`
 	FrontmostBundleID      string       `json:"frontmostBundleId"`
 	FrontmostPID           int          `json:"frontmostPid"`
+	ScreenLocked           bool         `json:"screenLocked"`
 	ScreenWidth            float64      `json:"screenWidth"`
 	ScreenHeight           float64      `json:"screenHeight"`
 	AccessibilityTrusted   bool         `json:"accessibilityTrusted"`
@@ -105,6 +106,7 @@ type ObserveUIResult struct {
 	FrontmostApp         string         `json:"frontmostApp"`
 	FrontmostBundleID    string         `json:"frontmostBundleId"`
 	FrontmostPID         int            `json:"frontmostPid"`
+	ScreenLocked         bool           `json:"screenLocked"`
 	WindowTitle          string         `json:"windowTitle,omitempty"`
 	WindowBounds         PixelRect      `json:"windowBounds"`
 	WindowBoundsNorm     NormalizedRect `json:"windowBoundsNorm"`
@@ -609,6 +611,7 @@ func (r *localToolRunner) executeDesktopAct(ctx context.Context, startGen uint64
 			"deltaUI": map[string]any{
 				"frontmostApp":      afterObs.FrontmostApp,
 				"frontmostBundleId": afterObs.FrontmostBundleID,
+				"screenLocked":      afterObs.ScreenLocked,
 				"windowTitle":       afterObs.WindowTitle,
 				"beforeCount":       len(beforeObs.Elements),
 				"afterCount":        len(afterObs.Elements),
@@ -642,6 +645,7 @@ func (r *localToolRunner) executeDesktopAct(ctx context.Context, startGen uint64
 			"pausedByUser":  false,
 			"deltaUI": map[string]any{
 				"frontmostApp":      afterObs.FrontmostApp,
+				"screenLocked":      afterObs.ScreenLocked,
 				"windowTitle":       afterObs.WindowTitle,
 				"beforeCount":       len(beforeObs.Elements),
 				"afterCount":        len(afterObs.Elements),
@@ -799,6 +803,7 @@ func (r *localToolRunner) executeDesktopAct(ctx context.Context, startGen uint64
 	deltaUI := map[string]any{
 		"frontmostApp":      afterObs.FrontmostApp,
 		"frontmostBundleId": afterObs.FrontmostBundleID,
+		"screenLocked":      afterObs.ScreenLocked,
 		"windowTitle":       afterObs.WindowTitle,
 		"beforeCount":       len(beforeObs.Elements),
 		"afterCount":        len(afterObs.Elements),
